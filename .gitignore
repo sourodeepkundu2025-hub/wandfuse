@@ -1,0 +1,9 @@
+/target/
+**/*.rs.bk
+*.pdb
+*.zip
+*.tar.gz
+.DS_Store
+Thumbs.db
+tmp/
+datasets_local/

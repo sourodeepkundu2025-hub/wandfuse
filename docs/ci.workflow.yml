@@ -1,0 +1,50 @@
+name: CI
+
+on:
+  push:
+    branches: ["main", "sourodeep/*"]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check-test-determinism:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo registry & build artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Format check
+        run: cargo fmt --all -- --check
+
+      - name: Clippy (-D warnings)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Unit, property, and integration tests
+        run: cargo test --workspace
+
+      - name: CLI dual-build logical_hash smoke verification
+        run: |
+          cargo build --release -p wandfuse-cli --bin wandfuse
+          ./target/release/wandfuse build --synth-docs 500 --dim 128 --quant sq8 --out-dir /tmp/wf_ci_a
+          ./target/release/wandfuse build --synth-docs 500 --dim 128 --quant sq8 --out-dir /tmp/wf_ci_b
+          ./target/release/wandfuse hash-verify --index-dir /tmp/wf_ci_a --compare-dir /tmp/wf_ci_b

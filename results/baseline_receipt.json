@@ -1,0 +1,252 @@
+[
+  {
+    "experiment_id": "b0_wandfuse-synth-50k",
+    "dataset_name": "wandfuse-synth-50k",
+    "dataset_track": "synthetic_stress",
+    "model_backend": "deterministic_local",
+    "embedder_recipe": "char_ngram_3_5 + random_indexing_ctx_w4 + word_bigram",
+    "num_docs": 50000,
+    "num_queries": 1000,
+    "dataset_sha256s": {
+      "synthetic_generator_spec": "ea40fcf453c0ac1f227271522893134a9c7d9695232b9b10a8acda6285ab972d"
+    },
+    "index_logical_hash": "40b43360dd52b67aa3d17ac5ee68f9d9ac1163d1dc9f0373df821286b044e596",
+    "config_sha256": "ac729065ce5f83e8314d16130b2cc3c1f5ebeee486312e4c529d2913adc40d90",
+    "baseline_metrics": {
+      "ndcg_at_10": 0.3042038672052332,
+      "recall_at_10": 0.3039166666666666,
+      "recall_at_100": 0.8251666666666664,
+      "mrr_at_10": 0.3745980158730163,
+      "map_at_100": 0.32850451735344544,
+      "num_queries": 1000
+    },
+    "baseline_latency": {
+      "warmup_reps": 1,
+      "timed_reps": 5,
+      "queries_per_rep": 1000,
+      "p50_ms": {
+        "median": 0.54245,
+        "iqr": 0.04719999999999991,
+        "min": 0.52245,
+        "max": 0.59055
+      },
+      "p95_ms": {
+        "median": 1.088245,
+        "iqr": 0.09669000000000005,
+        "min": 0.9915899999999997,
+        "max": 1.153165
+      },
+      "p99_ms": {
+        "median": 1.409346,
+        "iqr": 0.043878000000000084,
+        "min": 1.3477599999999996,
+        "max": 1.5565379999999995
+      },
+      "mean_ms": {
+        "median": 0.5989051000000002,
+        "iqr": 0.03295129999999946,
+        "min": 0.5599123999999993,
+        "max": 0.6146518000000002
+      },
+      "qps": {
+        "median": 1669.1576062009874,
+        "iqr": 94.61474552596337,
+        "min": 1626.3547535096736,
+        "max": 1785.446468743974
+      },
+      "peak_rss_mib": 231.1875,
+      "sla_target_ms": null,
+      "sla_violation_rate": 0.0,
+      "sla_clipped_rate": 0.0
+    }
+  },
+  {
+    "experiment_id": "b0_scifact",
+    "dataset_name": "scifact",
+    "dataset_track": "real_public_beir",
+    "model_backend": "deterministic_local",
+    "embedder_recipe": "char_ngram_3_5 + random_indexing_ctx_w4 + word_bigram",
+    "num_docs": 5183,
+    "num_queries": 300,
+    "dataset_sha256s": {
+      "corpus.jsonl": "dec31c8182f3d744c7d2c09423756fd1d17cbef75808db13ba01cc0aab4d1ac6",
+      "qrels/test.tsv": "0864bb985e0ca2367ba217977e72004d549054b2b06666ed9d4825ac7c21284c",
+      "queries.jsonl": "8ff84a7c903f722981cd8d595c022660140c51867b27608a6d4910db86080313"
+    },
+    "index_logical_hash": "5bcaec0ee260a83e6bc41feb30ed16c51bee0f566f95ce9a425b5d95d954ad60",
+    "config_sha256": "ac729065ce5f83e8314d16130b2cc3c1f5ebeee486312e4c529d2913adc40d90",
+    "baseline_metrics": {
+      "ndcg_at_10": 0.5776572391507215,
+      "recall_at_10": 0.7324444444444445,
+      "recall_at_100": 0.9079999999999999,
+      "mrr_at_10": 0.5324431216931217,
+      "map_at_100": 0.5326939122718088,
+      "num_queries": 300
+    },
+    "baseline_latency": {
+      "warmup_reps": 1,
+      "timed_reps": 5,
+      "queries_per_rep": 300,
+      "p50_ms": {
+        "median": 0.40995,
+        "iqr": 0.013499999999999956,
+        "min": 0.38395,
+        "max": 0.4286
+      },
+      "p95_ms": {
+        "median": 0.7561400000000001,
+        "iqr": 0.029799999999999938,
+        "min": 0.7460500000000001,
+        "max": 0.7870600000000001
+      },
+      "p99_ms": {
+        "median": 0.940801,
+        "iqr": 0.027518000000000375,
+        "min": 0.8690539999999995,
+        "max": 0.96093
+      },
+      "mean_ms": {
+        "median": 0.4499009999999997,
+        "iqr": 0.001871000000000067,
+        "min": 0.4339049999999998,
+        "max": 0.45384600000000014
+      },
+      "qps": {
+        "median": 2221.6182711810934,
+        "iqr": 9.154953394770473,
+        "min": 2202.352112055675,
+        "max": 2303.553000147427
+      },
+      "peak_rss_mib": 78.1328125,
+      "sla_target_ms": null,
+      "sla_violation_rate": 0.0,
+      "sla_clipped_rate": 0.0
+    }
+  },
+  {
+    "experiment_id": "b0_nfcorpus",
+    "dataset_name": "nfcorpus",
+    "dataset_track": "real_public_beir",
+    "model_backend": "deterministic_local",
+    "embedder_recipe": "char_ngram_3_5 + random_indexing_ctx_w4 + word_bigram",
+    "num_docs": 3633,
+    "num_queries": 323,
+    "dataset_sha256s": {
+      "corpus.jsonl": "10cc83ef1826b1425e6a87090b5140b39b27755d5a27e48215a88611c899991f",
+      "qrels/test.tsv": "f8fba6ef3d4dd9c3a242a8ba4ae38276fc3622fce7dcbae764766d564542fd2a",
+      "queries.jsonl": "d024e6621b84925d485ae473d316a0c3af31c62c8068a59fb29d22f7613aef2a"
+    },
+    "index_logical_hash": "6012c4dafeeb84d0628ca38c5f431ca0459f0e2aa956184ff42209e1dda07d0a",
+    "config_sha256": "ac729065ce5f83e8314d16130b2cc3c1f5ebeee486312e4c529d2913adc40d90",
+    "baseline_metrics": {
+      "ndcg_at_10": 0.2834980281434404,
+      "recall_at_10": 0.12187304078709156,
+      "recall_at_100": 0.2529950796520957,
+      "mrr_at_10": 0.4590753845397808,
+      "map_at_100": 0.1195560636751769,
+      "num_queries": 323
+    },
+    "baseline_latency": {
+      "warmup_reps": 1,
+      "timed_reps": 5,
+      "queries_per_rep": 323,
+      "p50_ms": {
+        "median": 0.2767,
+        "iqr": 0.05739999999999995,
+        "min": 0.1718,
+        "max": 0.4028
+      },
+      "p95_ms": {
+        "median": 0.54723,
+        "iqr": 0.14551000000000003,
+        "min": 0.4789899999999999,
+        "max": 0.8098799999999998
+      },
+      "p99_ms": {
+        "median": 0.6899779999999993,
+        "iqr": 0.17405000000000048,
+        "min": 0.5924059999999997,
+        "max": 1.0152199999999998
+      },
+      "mean_ms": {
+        "median": 0.300866253869969,
+        "iqr": 0.06876904024767799,
+        "min": 0.22755294117647054,
+        "max": 0.45009999999999994
+      },
+      "qps": {
+        "median": 3322.2488847837917,
+        "iqr": 635.4586416152638,
+        "min": 2220.367714891037,
+        "max": 4392.9022667647705
+      },
+      "peak_rss_mib": 60.46875,
+      "sla_target_ms": null,
+      "sla_violation_rate": 0.0,
+      "sla_clipped_rate": 0.0
+    }
+  },
+  {
+    "experiment_id": "b0_fiqa",
+    "dataset_name": "fiqa",
+    "dataset_track": "real_public_beir",
+    "model_backend": "deterministic_local",
+    "embedder_recipe": "char_ngram_3_5 + random_indexing_ctx_w4 + word_bigram",
+    "num_docs": 57638,
+    "num_queries": 648,
+    "dataset_sha256s": {
+      "corpus.jsonl": "ff593e4df9933955dc3af83be0c3fa28ac7465f627e08c2e53593e734d506517",
+      "qrels/test.tsv": "6adc2a640dcdd22bb8b3858f89107adef2a7c3db20a63550dfa7a0f71e379e44",
+      "queries.jsonl": "eede1e61d4a0188940239b53ebc2da91f577a6a34679c812d1eb9090c29877bc"
+    },
+    "index_logical_hash": "de48b3939928b84233479969319bfcfd35c5fc953bca8313853273ba2d27f7a1",
+    "config_sha256": "ac729065ce5f83e8314d16130b2cc3c1f5ebeee486312e4c529d2913adc40d90",
+    "baseline_metrics": {
+      "ndcg_at_10": 0.1772671357755875,
+      "recall_at_10": 0.23134118539211132,
+      "recall_at_100": 0.5294213159953902,
+      "mrr_at_10": 0.22110584460121493,
+      "map_at_100": 0.14419047969634233,
+      "num_queries": 648
+    },
+    "baseline_latency": {
+      "warmup_reps": 1,
+      "timed_reps": 5,
+      "queries_per_rep": 648,
+      "p50_ms": {
+        "median": 1.3521,
+        "iqr": 0.4771000000000001,
+        "min": 1.03085,
+        "max": 1.5859999999999999
+      },
+      "p95_ms": {
+        "median": 2.33413,
+        "iqr": 1.0811749999999998,
+        "min": 1.7311899999999998,
+        "max": 3.200195
+      },
+      "p99_ms": {
+        "median": 3.0036749999999994,
+        "iqr": 1.1289539999999998,
+        "min": 2.1905909999999986,
+        "max": 4.531283999999995
+      },
+      "mean_ms": {
+        "median": 1.4492439814814801,
+        "iqr": 0.5686223765432117,
+        "min": 1.1026239197530858,
+        "max": 1.752231790123457
+      },
+      "qps": {
+        "median": 689.8166141692803,
+        "iqr": 290.6267714672947,
+        "min": 570.5109744565156,
+        "max": 906.6577642575081
+      },
+      "peak_rss_mib": 368.375,
+      "sla_target_ms": null,
+      "sla_violation_rate": 0.0,
+      "sla_clipped_rate": 0.0
+    }
+  }
+]

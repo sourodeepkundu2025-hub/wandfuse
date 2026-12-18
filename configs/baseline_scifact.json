@@ -1,0 +1,35 @@
+{
+  "experiment_name": "baseline_scifact_b0",
+  "dataset_track": "real_public_beir",
+  "dataset_name": "scifact",
+  "model_backend": "deterministic_local",
+  "embedder_dim": 256,
+  "bm25": {
+    "k1": 1.2,
+    "b": 0.75,
+    "delta": 0.5,
+    "block_size": 128,
+    "mode": "exhaustive_bm25_plus"
+  },
+  "hnsw": {
+    "quant_mode": "fp32",
+    "m": 16,
+    "ef_construction": 80,
+    "ef_search": 64,
+    "seed": 42
+  },
+  "fusion": {
+    "method": "rrf",
+    "rrf_k": 60.0
+  },
+  "anytime": {
+    "mode": "unconstrained"
+  },
+  "eval": {
+    "top_k": 100,
+    "warmup_reps": 1,
+    "timed_reps": 5,
+    "bootstrap_resamples": 2000,
+    "bootstrap_seed": 42
+  }
+}

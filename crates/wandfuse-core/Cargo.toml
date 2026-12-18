@@ -1,0 +1,16 @@
+[package]
+name = "wandfuse-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Core pure-Rust Block-Max WAND BM25+, FP32/SQ8/BQ1 HNSW, EDAF fusion, and Anytime SLA engine"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+unicode-normalization.workspace = true
+thiserror.workspace = true
