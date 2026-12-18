@@ -1,5 +1,5 @@
 {
-  "suite_name": "wandfuse_autoresearch_v0_1",
+  "suite_name": "wandfuse_autoresearch_v0_3",
   "model_backend": "deterministic_local",
   "embedder_dim": 256,
   "bm25": {
@@ -10,8 +10,8 @@
   },
   "hnsw": {
     "m": 16,
-    "ef_construction": 80,
-    "ef_search": 64,
+    "ef_construction": 64,
+    "ef_search": 200,
     "bq1_rescore_factor": 4,
     "seed": 42
   },
@@ -39,7 +39,7 @@
     "top_k": 100,
     "warmup_reps": 1,
     "timed_reps": 5,
-    "bootstrap_resamples": 2000,
+    "bootstrap_resamples": 10000,
     "bootstrap_seed": 42
   },
   "track_s": {

@@ -26,7 +26,7 @@ impl Default for HnswConfig {
         Self {
             m: 16,
             ef_construction: 64,
-            ef_search: 64,
+            ef_search: 200,
             seed: 42,
         }
     }
@@ -38,6 +38,8 @@ pub struct HnswSearchStats {
     pub distance_evals: u64,
     pub hops: u64,
     pub rescore_evals: u64,
+    #[serde(default)]
+    pub ef_base: usize,
     pub ef_eff_final: usize,
 }
 
@@ -442,11 +444,14 @@ impl HnswIndex {
         };
 
         let rescore_factor = self.store.rescore_factor();
-        let nav_k = (k * rescore_factor).min(self.store.num_vectors());
-        let rescore_beam = nav_k.min(160.max(k));
+        let nav_k = k
+            .saturating_mul(rescore_factor)
+            .min(self.store.num_vectors());
         let ef_base = ef_search_override
             .unwrap_or(self.config.ef_search)
-            .max(rescore_beam);
+            .max(nav_k)
+            .min(self.store.num_vectors());
+        stats.ef_base = ef_base;
         controller.begin_vec(ef_base);
 
         let pq = self.store.prepare_query(raw_query);
@@ -485,7 +490,7 @@ impl HnswIndex {
 
         let mut ef_eff = ef_base;
         while let Some(curr) = scratch.candidates.pop() {
-            let (stop, next_ef) = controller.step_vec(nav_k.min(k), ef_base);
+            let (stop, next_ef) = controller.step_vec(k.min(ef_base), ef_base);
             ef_eff = next_ef;
             if stop {
                 break;

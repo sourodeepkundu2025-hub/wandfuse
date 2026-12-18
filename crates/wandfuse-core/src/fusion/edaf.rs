@@ -1,7 +1,7 @@
 //! Novel Zero-ML Mechanism: Entropy-Dispersion Adaptive Fusion (`EDAF`).
 //!
 //! Computes a per-query lexical confidence weight `lambda(q) in [lambda_min, lambda_max]`
-//! in `O(M)` scalar operations (< 2 microseconds) from three scale-invariant signals:
+//! in `O(M log M)` scalar operations (~10-16 microseconds end-to-end) from three scale-invariant signals:
 //! 1. Boltzmann Normalized Concentration `C_m(q) = 1 - H(p^(m)) / ln(M)`
 //! 2. Top-Gap Dispersion `G_m(q) = (s_(1) - median(s_1..M)) / (IQR(s_1..M) + eps)`
 //! 3. Query Lexical Specificity `S_idf(q) = max_{t in q} IDF(t) / IDF_max`
@@ -184,23 +184,64 @@ pub fn edaf_fuse(
         return (Vec::new(), EdafDiagnostics::default());
     }
 
+    let s_idf = query_idf_specificity.clamp(0.0, 1.0);
+    // Gate 6 P1-5: Match Algorithm 1 by returning raw top-K when one branch is empty,
+    // avoiding DBSF 3-sigma clipping ties that could invert top outlier ordering.
+    if lex.is_empty() && vec.is_empty() {
+        return (
+            Vec::new(),
+            EdafDiagnostics {
+                lambda: 0.5,
+                s_idf,
+                ..EdafDiagnostics::default()
+            },
+        );
+    }
+    if lex.is_empty() {
+        let norm_vec = dbsf_normalize(vec);
+        let (c_vec, g_vec) = branch_concentration_and_gap(vec, &norm_vec, cfg.m.max(2), cfg.tau);
+        let z_lex = cfg.w_i * (s_idf - cfg.idf_pivot);
+        let z_vec = cfg.w_c * c_vec + cfg.w_g * g_vec.tanh();
+        let diag = EdafDiagnostics {
+            lambda: 0.0,
+            c_lex: 0.0,
+            c_vec,
+            g_lex: 0.0,
+            g_vec,
+            s_idf,
+            z_lex,
+            z_vec,
+        };
+        return (sort_and_truncate(vec.to_vec(), top_k), diag);
+    }
+    if vec.is_empty() {
+        let norm_lex = dbsf_normalize(lex);
+        let (c_lex, g_lex) = branch_concentration_and_gap(lex, &norm_lex, cfg.m.max(2), cfg.tau);
+        let z_lex = cfg.w_c * c_lex + cfg.w_g * g_lex.tanh() + cfg.w_i * (s_idf - cfg.idf_pivot);
+        let diag = EdafDiagnostics {
+            lambda: 1.0,
+            c_lex,
+            c_vec: 0.0,
+            g_lex,
+            g_vec: 0.0,
+            s_idf,
+            z_lex,
+            z_vec: 0.0,
+        };
+        return (sort_and_truncate(lex.to_vec(), top_k), diag);
+    }
+
     let norm_lex = dbsf_normalize(lex);
     let norm_vec = dbsf_normalize(vec);
 
-    let s_idf = query_idf_specificity.clamp(0.0, 1.0);
     let (c_lex, g_lex) = branch_concentration_and_gap(lex, &norm_lex, cfg.m.max(2), cfg.tau);
     let (c_vec, g_vec) = branch_concentration_and_gap(vec, &norm_vec, cfg.m.max(2), cfg.tau);
 
     let z_lex = cfg.w_c * c_lex + cfg.w_g * g_lex.tanh() + cfg.w_i * (s_idf - cfg.idf_pivot);
     let z_vec = cfg.w_c * c_vec + cfg.w_g * g_vec.tanh();
 
-    let lambda = if lex.is_empty() && !vec.is_empty() {
-        0.0
-    } else if vec.is_empty() && !lex.is_empty() {
-        1.0
-    } else {
-        cfg.lambda_min + (cfg.lambda_max - cfg.lambda_min) * sigmoid(cfg.beta * (z_lex - z_vec))
-    };
+    let lambda =
+        cfg.lambda_min + (cfg.lambda_max - cfg.lambda_min) * sigmoid(cfg.beta * (z_lex - z_vec));
     let vec_weight = 1.0 - lambda;
 
     let mut scores: HashMap<u32, f32> = HashMap::with_capacity(lex.len() + vec.len());
@@ -278,5 +319,18 @@ mod tests {
         };
         let (_, diag) = edaf_fuse(&branch, &branch, 10, 0.5, cfg);
         assert!((diag.lambda - 0.5).abs() < 1e-5);
+    }
+
+    #[test]
+    fn edaf_empty_branch_preserves_raw_outlier_order() {
+        // Gate 6 P1-5 regression: two outliers both exceeding mu + 3*sigma must keep raw order.
+        let mut vec_hits = vec![(20u32, 100.0_f32), (10u32, 50.0_f32)];
+        for i in 100..140u32 {
+            vec_hits.push((i, 1.0));
+        }
+        let (res, diag) = edaf_fuse(&[], &vec_hits, 5, 0.5, EdafConfig::default());
+        assert_eq!(diag.lambda, 0.0);
+        assert_eq!(res[0].0, 20);
+        assert_eq!(res[1].0, 10);
     }
 }

@@ -1,191 +1,175 @@
-# `wandfuse` Reproducible Benchmark & `/autoresearch` Ablation Report
+# `wandfuse` v0.3 Reproducible Benchmark & `/autoresearch` Ablation Report
 
-> **Strict Provenance & Reproducibility Receipts**
+> **Strict Provenance & Reproducibility Receipts (`v0.3-gate6-hardening`)**
 > - **Hardware Profile:** AMD Ryzen 7 5700U (8C/16T Zen 2, AVX2/FMA/POPCNT, 16 GB DDR4-3200), Rust `1.100.1` (`--release`, `opt-level=3`, thin LTO).
-> - **Model Backend:** `"deterministic_local"` (`char_ngram_3_5 + random_indexing_ctx_w4 + word_bigram`, `dim = 256`). Zero pretrained neural checkpoints are conflated with these measurements.
-> - **Latency Protocol:** 1 full untimed warmup pass over all queries followed by 5 independent timed repetitions; reported as `median ± IQR` (`Q3 - Q1`) across the 5 reps plus measured OS physical peak RSS (`MiB`).
-> - **Significance Protocol:** Paired query-unit bootstrap (`B = 2,000` resamples, deterministic seed `42`), 95% percentile CI, and two-sided paired sign-flip randomization $p$-value.
-> - **Artifact Receipts:** Every number below is sourced directly from [`results/baseline_receipt.json`](../results/baseline_receipt.json), [`results/track_r_report.json`](../results/track_r_report.json), [`results/track_s_report.json`](../results/track_s_report.json), and [`results/HYPOTHESIS_LOG.jsonl`](../results/HYPOTHESIS_LOG.jsonl), integrity-hashed in [`results/SHA256SUMS.json`](../results/SHA256SUMS.json).
+> - **Unified Engine Lock:** All 6 workloads (`scifact`/`nfcorpus` BGE-small Neural, `scifact`/`nfcorpus`/`fiqa` Local, `wandfuse-synth-50k` Track S) execute on the identical `v0.3-gate6-hardening` engine: `BP + BMM` lexical index, `HNSW(M=16, ef_construction=64, ef_search=200, seed=42)`, overflow-safe `i64` SQ8 dot product, unclamped `BQ1+2K/4K` rescoring, active HNSW `ef_eff(r)` contraction (`200 -> 10`), and exact `MiB = bytes / 1,048,576`.
+> - **Model Backends (Never Pooled):**
+>   - Track R-Neural: `"onnx_bge_small_en_v1_5"` (`Xenova/bge-small-en-v1.5`, `onnx/model_quantized.onnx`, 384-d CLS L2-normalized).
+>   - Track R-Local & Track S: `"deterministic_local"` (`char_ngram_3_5 + random_indexing_ctx_w4 + word_bigram`, `dim = 256`).
+> - **Latency Protocol:** Interleaved round-robin repetition scheduling (1 warmup pass + 5 timed reps in `H1/H2`, 7 timed reps in `H5` after a 2s thermal cooldown) reported strictly as `median ± IQR` (`Q3 - Q1`) plus physical peak RSS (`MiB`). Wall-clock SLA accuracy (`H4`) is coupled directly to the median-`p99` warm repetition.
+> - **Significance Protocol:** Paired query-unit bootstrap (`B = 10,000` resamples, deterministic seed `42`) for 95% percentile CIs, paired two-sided sign-flip randomization test (`p_min = 1 / 10,001 = 0.0001`), and step-down **Holm-Bonferroni** family-wise adjustment (`p_HB`).
+> - **Artifact Receipts:** Every number below is sourced verbatim from [`results/baseline_receipt.json`](../results/baseline_receipt.json), [`results/track_r_bp_report.json`](../results/track_r_bp_report.json), [`results/track_r_neural_report.json`](../results/track_r_neural_report.json), [`results/track_r_report.json`](../results/track_r_report.json), [`results/track_s_report.json`](../results/track_s_report.json), and [`results/HYPOTHESIS_LOG.jsonl`](../results/HYPOTHESIS_LOG.jsonl), verified in [`results/SHA256SUMS.json`](../results/SHA256SUMS.json).
 
 ---
 
-## 1. Frozen Baseline Receipts (`B0`: Exhaustive BM25+ + FP32 HNSW + `RRF(k=60)`)
+## 1. Frozen Baseline Receipts (`B0`: Exhaustive BM25+ + FP32 HNSW `ef=200` + `RRF(k=60)`)
 
-| Dataset | Track | Docs | Queries | `index_logical_hash` (prefix) | Dataset SHA-256 (`corpus.jsonl` / spec) | B0 nDCG@10 | B0 R@100 | B0 `p50` (ms) | B0 `p95` (ms) | B0 `p99` (ms) | B0 QPS | B0 / Sweep Peak RSS |
+| Dataset | Backend | Docs | Queries | `index_logical_hash` | Corpus SHA-256 | B0 nDCG@10 | B0 R@100 | B0 `p50` (ms) | B0 `p95` (ms) | B0 `p99` (ms) | B0 QPS | B0 / Sweep RSS |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **`scifact`** | `real_public_beir` | 5,183 | 300 | `5bcaec0ee260a83e` | `dec31c8182f3d744` | 0.5777 | 0.9080 | `0.410 ± 0.013` | `0.756 ± 0.030` | `0.941 ± 0.028` | `2,222 ± 9` | `78.1` / `94.7` MiB |
-| **`nfcorpus`** | `real_public_beir` | 3,633 | 323 | `6012c4dafeeb84d0` | `10cc83ef1826b142` | 0.2835 | 0.2530 | `0.277 ± 0.057` | `0.547 ± 0.146` | `0.690 ± 0.174` | `3,322 ± 635` | `60.5` / `74.5` MiB |
-| **`fiqa`** | `real_public_beir` | 57,638 | 648 | `de48b3939928b842` | `ff593e4df9933955` | 0.1773 | 0.5294 | `1.352 ± 0.477` | `2.334 ± 1.081` | `3.004 ± 1.129` | `690 ± 291` | `368.4` / `528.2` MiB |
-| **`wandfuse-synth-50k`** | `synthetic_stress` | 50,000 | 1,000 | `40b43360dd52b67a` | `ea40fcf453c0ac1f` | 0.3042 | 0.8252 | `0.542 ± 0.047` | `1.088 ± 0.097` | `1.409 ± 0.044` | `1,669 ± 95` | `231.2` / `377.3` MiB |
+| **`scifact`** | `onnx_bge_small_en_v1_5` | 5,183 | 300 | `928f068028ad0cc6` | `dec31c8182f3d744` | 0.7183 | 0.9683 | `0.442 ± 0.003` | `0.720 ± 0.047` | `1.045 ± 0.067` | `2,167 ± 45` | `59.9` / `84.9` MiB |
+| **`nfcorpus`** | `onnx_bge_small_en_v1_5` | 3,633 | 323 | `86765e914cbdfefd` | `10cc83ef1826b142` | 0.3644 | 0.3094 | `0.326 ± 0.011` | `0.563 ± 0.007` | `0.770 ± 0.098` | `2,818 ± 113` | `48.2` / `68.9` MiB |
+| **`scifact`** | `deterministic_local` | 5,183 | 300 | `a092a0d2a546a6d2` | `dec31c8182f3d744` | 0.5930 | 0.9080 | `0.410 ± 0.026` | `0.876 ± 0.238` | `1.086 ± 0.098` | `2,143 ± 384` | `51.1` / `71.9` MiB |
+| **`nfcorpus`** | `deterministic_local` | 3,633 | 323 | `441bd2ab85be2a1b` | `10cc83ef1826b142` | 0.2964 | 0.2512 | `0.214 ± 0.001` | `0.389 ± 0.036` | `0.561 ± 0.018` | `4,254 ± 7` | `43.9` / `65.7` MiB |
+| **`fiqa`** | `deterministic_local` | 57,638 | 648 | `b2489c2832be244e` | `ff593e4df9933955` | 0.1806 | 0.5299 | `1.129 ± 0.008` | `1.625 ± 0.050` | `2.094 ± 0.151` | `863 ± 11` | `277.3` / `397.8` MiB |
+| **`wandfuse-synth-50k`** | `deterministic_local` | 50,000 | 1,000 | `9fa5a34f9d561fa4` | `ea40fcf453c0ac1f` | 0.3449 | 0.8929 | `0.593 ± 0.003` | `0.955 ± 0.020` | `1.255 ± 0.065` | `1,620 ± 7` | `200.2` / `330.5` MiB |
 
 ---
 
-## 2. Hypothesis H1 — Block-Max WAND (`B = 128`) Exactness vs. Exhaustive BM25+
+## 2. Hypothesis H5 / H1 — Interleaved 6-Mode `BP` DocID Reordering & `BMW`/`BMM` (`k=10` & `k=100`)
 
-Target: exact top-10 parity (`0.0000` nDCG@10 diff, `<= 1e-6` score diff) and lexical `p95` speedup `>= 2.5x` on large corpora.
+Sourced verbatim from [`results/track_r_bp_report.json`](../results/track_r_bp_report.json) (7 interleaved warm reps per mode after a 2s post-build thermal cooldown). All `2,271 / 2,271` queries across all 6 modes achieve **`0.00e0` exact top-10 parity** at both `k = 10` and `k = 100`.
 
-| Dataset | Exact Top-10 Parity | Max Score Diff | Exh `p50` / `p95` (ms) | BMW `p50` / `p95` (ms) | `p50` / `p95` / `p99` Speedup | Avg Blocks Decoded (Exh -> BMW) | Avg Blocks Skipped | Posting Eval Reduction | Verdict |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **`wandfuse-synth-50k`** | **1,000 / 1,000** | `0.00e0` | `0.202` / `0.450` | **`0.081` / `0.153`** | **`2.49×` / `2.94×` / `2.78×`** | `174.1 -> 75.9` | `48.4` | **`13.41×`** | **PASS** |
-| **`scifact`** | **300 / 300** | `0.00e0` | `0.053` / `0.116` | `0.081` / `0.267` | `0.65×` / `0.43×` / `0.43×` | `30.2 -> 29.6` | `0.2` | `8.58×` | `NULL_OR_FAIL` |
-| **`nfcorpus`** | **323 / 323** | `0.00e0` | `0.005` / `0.023` | `0.007` / `0.031` | `0.73×` / `0.73×` / `0.73×` | `5.8 -> 5.6` | `0.0` | `3.66×` | `NULL_OR_FAIL` |
-| **`fiqa` (57.6K)** | **648 / 648** | `0.00e0` | `0.213` / `0.524` | `0.358` / `1.332` | `0.60×` / `0.39×` / `0.37×` | `162.0 -> 158.9` | `2.5` | **`15.01×`** | `NULL_OR_FAIL` |
-
-**Honest Systems Diagnosis:** Across all `2,271 / 2,271` queries (plus `500 / 500` random Zipfian property-test queries), Block-Max WAND matches exhaustive BM25+ to `0.00e0` and eliminates `3.66×–15.01×` of individual posting evaluations. On `wandfuse-synth-50k`, BMW skips `48.4` blocks/query and achieves **`2.94×` `p95` speedup**. On BEIR `fiqa`, despite a **`15.01×` posting reduction**, lexicographically sorted random BEIR `_id` ordering produces uniform block-max upper bounds across `B = 128` blocks (`158.9/162` blocks still decoded), so sequential TAAT array accumulation wins in wall-clock time until BP/impact docID reordering is added.
-
----
-
-## 3. Hypothesis H2 — Three-Tier Quantized HNSW (`FP32` vs. `SQ8` vs. `BQ1 + 4K Rescore`)
-
-Targets: SQ8 `>= 3.5×` vector RAM reduction with `< 0.01` nDCG@10 loss; BQ1 + `4K` SQ8 rescore `>= 10×` navigation RAM reduction with `< 0.025` nDCG@10 loss and `p95 <= FP32`.
-
-| Dataset | Tier | Dense nDCG@10 | Dense R@100 | Hybrid EDAF nDCG@10 | Dense `p50` / `p95` (ms) | Nav RAM Compression | Total Vector Compression | Dense Point $\Delta$ vs FP32 |
+| Dataset (Build, Log-Gap, Payload) | Mode (`k = 10`) | `p50` (ms) | `p95` (ms) | `p99` (ms) | `p50` / `p95` / `p99` vs. Unsorted Exh | Blk Dec / Skip | Posting Red. | `k=100` `p95` Speedup |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **`scifact`** | `fp32` | 0.4614 | 0.7817 | 0.6231 | `1.518` / `2.420` | `1.00×` | `1.00×` | baseline |
-| *(PASS)* | `sq8` | 0.4600 | 0.7751 | 0.6243 | `0.085` / `0.180` | **`3.99×`** | **`3.99×`** | `-0.0014` |
-| | `bq1_no_rescore` | 0.3140 | 0.6362 | 0.5973 | `0.063` / `0.088` | **`31.80×`** | **`31.80×`** | `-0.1474` |
-| | `bq1_sq8_4k_rescore` | 0.4575 | 0.7087 | 0.6225 | `0.110` / `0.192` | **`31.80×`** | `3.55×` | **`-0.0039`** |
-| **`nfcorpus`** | `fp32` | 0.2208 | 0.1817 | 0.3071 | `0.186` / `0.423` | `1.00×` | `1.00×` | baseline |
-| *(PARTIAL)* | `sq8` | 0.2207 | 0.1821 | 0.3074 | `0.095` / `0.199` | **`3.99×`** | **`3.99×`** | **`-0.00005`** |
-| | `bq1_no_rescore` | 0.0704 | 0.1078 | 0.2642 | `0.062` / `0.094` | **`31.72×`** | **`31.72×`** | `-0.1504` |
-| | `bq1_sq8_4k_rescore` | 0.1924 | 0.1331 | 0.2828 | `1.319` / `2.069` | **`31.72×`** | `3.55×` | `-0.0283` *(>0.025 target)* |
-| **`fiqa` (57.6K)** | `fp32` | 0.1109 | 0.3180 | 0.1938 | `0.542` / `1.130` | `1.00×` | `1.00×` | baseline |
-| *(PASS)* | `sq8` | 0.1066 | 0.3216 | 0.1947 | `0.308` / `0.575` | **`4.00×`** | **`4.00×`** | **`-0.0043`** (`1.97×` faster p95) |
-| | `bq1_no_rescore` | 0.0352 | 0.1352 | 0.1657 | `0.144` / `0.336` | **`31.98×`** | **`31.98×`** | `-0.0757` |
-| | `bq1_sq8_4k_rescore` | 0.0879 | 0.1633 | 0.1772 | `0.363` / `0.734` | **`31.98×`** | `3.55×` | **`-0.0230`** (`1.54×` faster p95) |
-| **`wandfuse-synth-50k`** | `fp32` | 0.3571 | 0.5953 | 0.3816 | `0.259` / `0.663` | `1.00×` | `1.00×` | baseline |
-| *(PASS)* | `sq8` | 0.3560 | 0.5913 | 0.3795 | `0.152` / `0.332` | **`4.00×`** | **`4.00×`** | **`-0.0011`** (`2.00×` faster p95) |
-| | `bq1_no_rescore` | 0.3353 | 0.7576 | 0.3949 | `0.080` / `0.138` | **`31.98×`** | **`31.98×`** | `-0.0218` |
-| | `bq1_sq8_4k_rescore` | **0.4795** | **0.8095** | **0.4120** | `0.205` / `0.468` | **`31.98×`** | `3.55×` | **`+0.1225`** (`1.42×` faster p95) |
+| **`scifact`** (`299 ms`, `-13.72%`, `-1.66%`) | `unsorted_exhaustive` | `0.0343 ± 0.0007` | `0.0709 ± 0.0033` | `0.0966 ± 0.0096` | `1.00×` / `1.00×` / `1.00×` | `30.2` / `0.0` | `1.00×` | `1.00×` |
+| *(5,183 docs / 300 q, 46.0 MiB)* | `bp_exhaustive` | `0.0348 ± 0.0009` | `0.0687 ± 0.0046` | `0.0929 ± 0.0218` | `0.99×` / `1.03×` / `1.04×` | `30.2` / `0.0` | `1.00×` | `1.13×` |
+| | `unsorted_bmw` / `bp_bmw` | `0.0613` / `0.0546` | `0.2111` / `0.1827` | `0.3156` / `0.2685` | `0.56×/0.34×` vs `0.63×/0.39×` | `27.8` / `0.9` *(BP)* | `7.96×` | `0.39×` |
+| | `unsorted_bmm` / **`bp_bmm`** | `0.0374` / `0.0385` | `0.1117` / `0.1124` | `0.1540` / `0.1738` | `0.92×/0.63×` vs `0.89×/0.63×` | `25.5` / `1.8` *(BP)* | `3.45×` | `0.60×` |
+| **`nfcorpus`** (`190 ms`, `-5.75%`, `-0.75%`) | `unsorted_exhaustive` | `0.0058 ± 0.0008` | `0.0248 ± 0.0063` | `0.0362 ± 0.0138` | `1.00×` / `1.00×` / `1.00×` | `5.8` / `0.0` | `1.00×` | `1.00×` |
+| *(3,633 docs / 323 q, 36.5 MiB)* | `bp_exhaustive` | `0.0058 ± 0.0019` | `0.0249 ± 0.0117` | `0.0375 ± 0.0179` | `1.00×` / `1.00×` / `0.96×` | `5.8` / `0.0` | `1.00×` | `0.97×` |
+| | `bp_bmw` / **`bp_bmm`** | `0.0077` / `0.0070` | `0.0360` / `0.0291` | `0.0506` / `0.0397` | `0.75×/0.69×` vs `0.83×/0.85×` | `5.3` / `0.2` *(BMM)* | `2.69×` | `0.65×` |
+| **`fiqa`** (`2,770 ms`, `-14.75%`, `-2.27%`) | `unsorted_exhaustive` | `0.1728 ± 0.0089` | `0.4485 ± 0.0103` | `0.5718 ± 0.0356` | `1.00×` / `1.00×` / `1.00×` | `162.0` / `0.0` | `1.00×` | `1.00×` |
+| *(57,638 docs / 648 q, 178.9 MiB)* | `bp_exhaustive` | `0.1709 ± 0.0037` | `0.4308 ± 0.0069` | `0.5997 ± 0.0539` | `1.01×` / `1.04×` / `0.95×` | `162.0` / `0.0` | `1.00×` | `0.99×` |
+| | `unsorted_bmw` / `bp_bmw` | `0.2781` / `0.2290` | `1.0456` / `0.8866` | `1.4842` / `1.2345` | `0.62×/0.43×` vs `0.75×/0.51×` | `145.8` / `13.9` *(BP)* | **`16.48×`** | `0.39×` |
+| | `unsorted_bmm` / **`bp_bmm`** | `0.1537` / **`0.1445`** | `0.5067` / `0.5065` | `0.6499` / `0.6413` | `1.12×/0.89×` vs **`1.20×`**/`0.89×`/`0.89×` | **`119.5` / `34.7`** *(BP)* | `3.74×` | `0.65×` |
+| **`wandfuse-synth-50k`** (`1,045 ms`, **`-28.15%`**, **`-6.14%`**) | `unsorted_exhaustive` | `0.1754 ± 0.0102` | `0.4004 ± 0.0579` | `0.5114 ± 0.1189` | `1.00×` / `1.00×` / `1.00×` | `174.1` / `0.0` | `1.00×` | `1.00×` |
+| *(50,000 docs / 1,000 q, 119.2 MiB)* | `bp_exhaustive` | `0.1770 ± 0.0040` | `0.4061 ± 0.0107` | `0.5426 ± 0.0917` | `0.99×` / `0.99×` / `0.94×` | `174.1` / `0.0` | `1.00×` | `0.97×` |
+| | **`unsorted_bmw`** | `0.0707 ± 0.0018` | **`0.1302 ± 0.0175`** | **`0.2107 ± 0.0580`** | **`2.48×` / `3.08×` / `2.43×`** | `75.9` / `48.4` | **`13.41×`** | `0.60×` |
+| | **`bp_bmw`** | **`0.0646 ± 0.0010`** | `0.2324 ± 0.0128` | `0.3343 ± 0.0315` | **`2.72×` / `1.72×` / `1.53×`** | **`40.1` / `58.0`** | `10.87×` | `0.65×` |
+| | `bp_bmm` | `0.0794 ± 0.0016` | `0.4454 ± 0.0312` | `0.6044 ± 0.0567` | **`2.21×`** / `0.90×` / `0.85×` | `73.4` / `58.1` | `3.23×` | `0.59×` |
+
+**Honest Systems Phase Boundary:** Eliminating thermal throttling via interleaved scheduling reveals a clean, consistent hardware phase boundary (matching `H1` in both `track_r_neural_report.json` and `track_r_report.json` within `<5%`): on small L2-resident corpora (`3.6K–5.2K` docs) and at deep `k = 100` candidate depth, linear TAAT array accumulation outperforms DAAT block-skipping (`0.59×–0.92×` at `k=10`; `0.59×–0.65×` at `k=100`). At `50K–57.6K` docs and `k = 10`, DAAT pruning crosses over: `bp_bmm` hits `1.20×` median speedup on `fiqa` (`34.7` skipped blocks/q), while `bp_bmw` achieves `2.72×` median / `1.72×` `p95` speedup (`77%` fewer decoded blocks, `-28.15%` log-gap, `-6.14%` bytes) and `unsorted_bmw` achieves `3.08×` `p95` speedup on `wandfuse-synth-50k`.
 
 ---
 
-## 4. Hypothesis H3 — Fusion Grid (`RRF`, `CC-MinMax`, `CC-TMM`, `DBSF`) vs. Novel `EDAF`
+## 3. Hypothesis H2 — Matched-`ef` Three-Tier Quantized HNSW (All 6 Workloads)
 
-### 4.1 Full Comparative Fusion Table (`nDCG@10` / `Recall@100`)
+All tiers (`FP32`, `SQ8`, `BQ1 raw`, `BQ1+2K SQ8`, `BQ1+2K FP32`) run at **100% matched `ef_base = 200`** (`200` rescore candidates for `2K`), while unclamped **`BQ1+4K` (`400` rescore candidates, `ef_base = 400`)** is compared against matched **`FP32 (ef = 400)`** — all timed with interleaved 8-mode scheduling and exact `MiB = bytes / 1,048,576`.
 
-| Method | `scifact` (Track R) | `nfcorpus` (Track R) | `fiqa` (Track R) | Track R Macro nDCG@10 | `wandfuse-synth-50k` (Track S) |
-| :--- | :---: | :---: | :---: | :---: | :---: |
-| `lexical_bm25_plus` | 0.6821 / 0.9169 | 0.3228 / 0.2429 | 0.2448 / 0.5463 | 0.4166 | 0.3899 / 0.6000 |
-| `dense_fp32_hnsw` | 0.4614 / 0.7817 | 0.2208 / 0.1817 | 0.1109 / 0.3180 | 0.2644 | 0.3571 / 0.5953 |
-| `rrf_k10` | 0.6137 / 0.9080 | 0.2957 / 0.2530 | 0.2032 / 0.5294 | 0.3709 | 0.3736 / 0.8252 |
-| `rrf_k30` | 0.5874 / 0.9080 | 0.2889 / 0.2530 | 0.1832 / 0.5294 | 0.3532 | 0.3200 / 0.8252 |
-| `rrf_k60` *(B0 baseline)* | 0.5777 / 0.9080 | 0.2835 / 0.2530 | 0.1773 / 0.5294 | 0.3461 | 0.3042 / 0.8252 |
-| `rrf_k100` | 0.5759 / 0.9080 | 0.2830 / 0.2530 | 0.1734 / 0.5294 | 0.3441 | 0.3036 / 0.8252 |
-| `dbsf_a0.5` | 0.5823 / 0.9113 | 0.2775 / 0.2516 | 0.1825 / 0.5312 | 0.3474 | 0.3178 / 0.7568 |
-| Best static `CC` *(oracle alpha=0.9)* | 0.6780 (`cc_minmax_a0.9`) | 0.3269 (`cc_tmm_a0.9`) | 0.2486 (`cc_minmax_a0.9`) | 0.4178 | 0.3922 (`cc_minmax_a0.9`) |
-| **`edaf` (novel, zero-ML, zero-tuning)** | **0.6231 / 0.9252** | **0.3071 / 0.2559** | **0.1938 / 0.5209** | **0.3747** | **0.3816 / 0.6000** |
-
-### 4.2 Paired Query Bootstrap Significance (`B = 2,000`, seed `42`)
-
-| Dataset | `EDAF` vs `RRF(k=60)` | `EDAF` vs `DBSF(0.5)` | `EDAF` vs Best Oracle `CC` | `EDAF` p99 Overhead |
-| :--- | :--- | :--- | :--- | :---: |
-| **`scifact`** | **`+0.0454`** `[+0.0243, +0.0676]`, `p=0.0005` (**sig+**) | **`+0.0408`** `[+0.0262, +0.0572]`, `p=0.0005` (**sig+**) | `-0.0549` `[-0.0813, -0.0306]`, `p=0.0010` (sig-) | `0.0221 ms` |
-| **`nfcorpus`** | **`+0.0236`** `[+0.0127, +0.0363]`, `p=0.0005` (**sig+**) | **`+0.0297`** `[+0.0185, +0.0423]`, `p=0.0005` (**sig+**) | `-0.0198` `[-0.0305, -0.0098]`, `p=0.0005` (sig-) | `0.0189 ms` |
-| **`fiqa`** | **`+0.0165`** `[+0.0097, +0.0240]`, `p=0.0005` (**sig+**) | **`+0.0113`** `[+0.0061, +0.0169]`, `p=0.0005` (**sig+**) | `-0.0548` `[-0.0697, -0.0407]`, `p=0.0005` (sig-) | `0.0341 ms` |
-| **`wandfuse-synth-50k`** | **`+0.0774`** `[+0.0666, +0.0883]`, `p=0.0005` (**sig+**) | **`+0.0638`** `[+0.0538, +0.0735]`, `p=0.0005` (**sig+**) | `-0.0106` `[-0.0142, -0.0069]`, `p=0.0005` (sig-) | `0.0271 ms` |
-
-### 4.3 Query-IDF Decile Adaptation Slices (`D1` Lowest vs. `D5` Mid vs. `D10` Highest $S_{\text{idf}}(q)$)
-
-| Dataset | Slice | $S_{\text{idf}}(q)$ Range | Mean `EDAF` $\lambda(q)$ | `RRF60` nDCG@10 | `DBSF` nDCG@10 | **`EDAF` nDCG@10** | $\Delta(\text{EDAF} - \text{RRF60})$ |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **`scifact`** | `D1` (n=30) | `[0.434, 0.623]` | `0.518` | 0.3899 | 0.3889 | 0.3916 | `+0.0017` |
-| | `D5` (n=30) | `[0.802, 0.841]` | `0.681` | 0.4526 | 0.4521 | 0.5089 | `+0.0563` |
-| | `D10` (n=30) | `[1.000, 1.000]` | **`0.757`** | 0.6533 | 0.7062 | **0.7579** | **`+0.1046`** |
-| **`nfcorpus`** | `D1` (n=32) | `[0.000, 0.434]` | **`0.189`** | 0.1438 | 0.1337 | 0.1322 | `-0.0116` |
-| | `D5` (n=32) | `[0.685, 0.728]` | `0.604` | 0.3950 | 0.3881 | 0.3971 | `+0.0021` |
-| | `D10` (n=33) | `[0.934, 1.000]` | **`0.793`** | 0.1865 | 0.1468 | **0.2307** | **`+0.0442`** |
-| **`fiqa`** | `D1` (n=64) | `[0.193, 0.358]` | **`0.367`** | 0.1255 | 0.1231 | 0.1263 | `+0.0009` |
-| | `D5` (n=65) | `[0.490, 0.529]` | `0.485` | 0.1875 | 0.2018 | 0.2011 | `+0.0136` |
-| | `D10` (n=65) | `[0.752, 1.000]` | **`0.695`** | 0.2229 | 0.2437 | **0.3105** | **`+0.0876`** |
-
-On every Track R dataset, `EDAF` smoothly increases $\lambda(q)$ as $S_{\text{idf}}(q)$ rises (`0.19 -> 0.79` on `nfcorpus`, `0.37 -> 0.70` on `fiqa`, `0.52 -> 0.76` on `scifact`), delivering its largest gains (`+0.044` to `+0.105` nDCG@10 over `RRF60`) in the rare-term/entity `D10` slice.
-
----
-
-## 5. Hypothesis H4 — Anytime SLA Controller (Work-Unit & Wall-Clock Sweeps)
-
-Tested on `BMW + SQ8 HNSW + EDAF` across 5 deterministic work budgets (`100%..25%`) and 4 wall-clock SLA targets (`1.5×..0.5×` unconstrained `p95`). **Zero panics and zero empty results across all `22,710` SLA-governed queries.**
-
-| Dataset | Unconstrained `nDCG@10` / `p95` / `p99` | 75% Work Retention (`p99`) | 50% Work Retention (`p99`) | 25% Work Retention (`p99`) | `1.0×` Wall SLA Target (`p99`, Viol %, Retention) | Verdict |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **`wandfuse-synth-50k`** | `0.3795` / `1.068` / `1.387 ms` | `99.97%` (`1.309 ms`) | **`98.77%`** (`1.016 ms`) | **`97.44%`** (`0.824 ms`) | `1.068 ms` (`p99=0.960 ms`, `0.24%` viol, `94.25%` ret) | **PASS** |
-| **`scifact`** | `0.6243` / `0.578` / `0.739 ms` | `94.84%` (`0.519 ms`) | `64.24%` (`0.338 ms`) | `32.82%` (`0.388 ms`) | `0.578 ms` (`p99=0.556 ms`, **`0.00%` viol**, `93.13%` ret) | `NULL_OR_FAIL` *(50% work)* |
-| **`nfcorpus`** | `0.3074` / `0.398` / `0.564 ms` | `99.48%` (`0.462 ms`) | `91.12%` (`0.361 ms`) | `74.37%` (`0.142 ms`) | `0.398 ms` (`p99=0.347 ms`, **`0.25%` viol**, **`99.50%` ret**) | `NULL_OR_FAIL` *(50% work)* |
-| **`fiqa` (57.6K)** | `0.1947` / `2.366` / `3.062 ms` | `96.93%` (`2.202 ms`) | `83.59%` (`1.453 ms`) | `36.31%` (`0.589 ms`) | `2.366 ms` (`p99=1.751 ms`, **`0.00%` viol**, **`96.65%` ret**) | `NULL_OR_FAIL` *(50% work)* |
-
-**Takeaway:** Wall-clock SLA enforcement meets `p99 <= 1.05 * T_SLA` with `0.00%–0.25%` violation rates across all 4 datasets (and `93.1%–99.5%` nDCG@10 retention at `1.0×` `T_SLA`). Hard 50%-work early termination retains `98.77%` on Track S (`wandfuse-synth-50k`) and `83.6%–91.1%` on `fiqa`/`nfcorpus`, while dropping to `64.2%` on long-query `scifact` because random docID ordering leaves relevant abstracts in the unscanned tail — reinforcing BP/impact docID ordering as the highest-leverage next engineering milestone.
-
----
-
-## 6. Hypothesis H5 — Pure-Rust Recursive Graph Bisection (`BP`) DocID Reordering & Block-Max MaxScore (`BMM`)
-
-Sourced verbatim from [`results/track_r_bp_report.json`](../results/track_r_bp_report.json). Compares 5 exact top-10 lexical modes (`0.00e0` max score diff across all `1,271 / 1,271` real BEIR queries) under identical `B = 128` block-compressed postings.
-
-| Dataset | Payload Bytes (Unsorted -> BP) | Log-Gap Red. | BP Build | Mode | Exact Top-10 | Avg Blocks Decoded / Skipped | Posting Eval Red. | `p50` (ms) | `p95` (ms) | `p99` (ms) | `p50` / `p95` / `p99` Speedup |
-| :--- | :---: | :---: | :---: | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **`scifact`** | `1,050,690 -> 1,033,264` (`-1.66%`) | **`-13.72%`** | `2,953 ms` | `unsorted_exhaustive` | 300/300 | `30.2` / `0.0` | `1.00×` | 0.582 | 1.280 | 1.672 | `1.00×` / `1.00×` / `1.00×` |
-| *(43.8 MiB)* | | | | `unsorted_bmw` | 300/300 | `29.6` / `0.2` | `8.58×` | 0.907 | 3.174 | 4.642 | `0.64×` / `0.40×` / `0.36×` |
-| | | | | `unsorted_bmm` | 300/300 | `28.0` / `1.3` | `3.55×` | 0.076 | 0.230 | 0.323 | `7.65×` / `5.58×` / `5.17×` |
-| | | | | `bp_bmw` | 300/300 | `27.8` / `0.9` | `7.96×` | 0.116 | 0.391 | 0.517 | **`5.01×` / `3.27×` / `3.24×`** |
-| | | | | **`bp_bmm`** | **300/300** | **`25.5` / `1.8`** | `3.45×` | **0.084** | **0.282** | **0.390** | **`6.97×` / `4.54×` / `4.29×`** |
-| **`nfcorpus`** | `783,820 -> 777,970` (`-0.75%`) | **`-5.75%`** | `452 ms` | `unsorted_exhaustive` | 323/323 | `5.8` / `0.0` | `1.00×` | 0.013 | 0.074 | 0.125 | `1.00×` / `1.00×` / `1.00×` |
-| *(34.6 MiB)* | | | | `unsorted_bmw` | 323/323 | `5.6` / `0.0` | `3.66×` | 0.019 | 0.070 | 0.111 | `0.71×` / `1.06×` / `1.13×` |
-| | | | | `bp_bmw` | 323/323 | `5.5` / `0.1` | `3.76×` | 0.016 | 0.066 | 0.094 | `0.84×` / `1.12×` / `1.33×` |
-| | | | | **`bp_bmm`** | **323/323** | **`5.3` / `0.2`** | `2.69×` | **0.012** | **0.046** | **0.065** | **`1.06×` / `1.59×` / `1.92×`** |
-| **`fiqa` (57.6K)** | `6,774,888 -> 6,621,201` (`-2.27%`) | **`-14.75%`** | `8,968 ms` | `unsorted_exhaustive` | 648/648 | `162.0` / `0.0` | `1.00×` | 0.299 | 0.833 | 1.748 | `1.00×` / `1.00×` / `1.00×` |
-| *(174.6 MiB)* | | | | `unsorted_bmw` | 648/648 | `158.9` / `2.5` | `15.01×` | 0.530 | 1.854 | 2.658 | `0.56×` / `0.45×` / `0.66×` |
-| | | | | `bp_bmw` | 648/648 | `145.8` / **`13.9`** | **`16.48×`** | 0.483 | 1.778 | 2.446 | `0.62×` / `0.47×` / `0.71×` |
-| | | | | **`bp_bmm`** | **648/648** | **`119.5` / `34.7`** | `3.74×` | **0.320** | **1.048** | **1.378** | `0.93×` / `0.79×` / **`1.27×`** |
-
-**H5 Diagnosis:** Pure-Rust BP reordering monotonically reduces Dhulipala log-gap bits on all 3 BEIR corpora (`-5.75%` to `-14.75%`), boosts `fiqa` BMW skipped blocks **`5.56×`** (`2.5 -> 13.9`) and `bp_bmm` skipped blocks to **`34.7`/query** (`1.27×` `p99` speedup, `2.03×` faster than v0.1 `unsorted_bmw`), and paired with `BMM` achieves **`6.97×` `p50` / `4.54×` `p95`** on `scifact` and **`1.59×` `p95` / `1.92×` `p99`** on `nfcorpus`.
-
----
-
-## 7. Hypothesis H6 — Track R-Neural (`Xenova/bge-small-en-v1.5`, 384-d ONNX + BP-Reordered BM25+)
-
-Sourced verbatim from [`results/track_r_neural_report.json`](../results/track_r_neural_report.json) (`"model_backend": "onnx_bge_small_en_v1_5"`, 384-d CLS L2-normalized embeddings, `5-rep` warm latency, `B = 2,000` paired bootstrap seed `42`).
-
-### 7.1 Neural 384-d Quantized HNSW (`H2` PASS on Both Real BEIR Datasets)
-
-| Dataset (Peak RSS) | Tier | Dense nDCG@10 | Dense R@100 | Hybrid EDAF nDCG@10 | Dense `p50` / `p95` (ms) | Nav RAM Compression | Dense Point $\Delta$ vs FP32 |
+| Workload (Verdict) | Tier (`ef_base`, rescore) | Dense nDCG@10 | Dense R@100 | $\Delta$ vs. FP32 (`p_HB`) | $\Delta$ vs. `FP32 ef=400` | Nav RAM (MiB, Comp.) | Dense `p95` (ms, `median ± IQR`) |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **`scifact`** (`86.3 MiB`) | `fp32` | 0.7107 | 0.9533 | 0.7173 | `0.771` / `1.975` | `1.00×` | baseline |
-| *(PASS)* | **`sq8`** | **0.7106** | **0.9533** | **0.7174** | **`0.340` / `0.873`** (`2.26×` faster) | **`3.99×`** | **`-0.0001`** |
-| | `bq1_no_rescore` | 0.6179 | 0.8937 | 0.7011 | `0.103` / `0.258` | **`31.80×`** | `-0.0928` |
-| | **`bq1_sq8_4k_rescore`** | **0.7078** | **0.9227** | **0.7087** | **`0.243` / `0.877`** (`2.25×` faster) | **`31.80×`** | **`-0.0029`** |
-| **`nfcorpus`** (`65.1 MiB`) | `fp32` | 0.3434 | 0.3035 | 0.3638 | `0.729` / `2.445` | `1.00×` | baseline |
-| *(PASS)* | **`sq8`** | **0.3430** | **0.3039** | **0.3637** | **`0.199` / `0.752`** (`3.25×` faster) | **`3.99×`** | **`-0.0004`** |
-| | `bq1_no_rescore` | 0.2802 | 0.2576 | 0.3476 | `0.073` / `0.108` | **`31.72×`** | `-0.0632` |
-| | **`bq1_sq8_4k_rescore`** | **0.3392** | **0.2844** | **0.3624** | **`0.241` / `0.807`** (`3.03×` faster) | **`31.72×`** | **`-0.0042`** |
-
-### 7.2 Neural Hybrid Fusion & Rare-Entity `D10` Decile Analysis (`BM25+` + `BGE-small-en-v1.5`)
-
-| Method / Slice | `scifact` nDCG@10 / R@100 | `nfcorpus` nDCG@10 / R@100 | Macro nDCG@10 |
-| :--- | :---: | :---: | :---: |
-| `lexical_bm25_plus` | 0.6821 / 0.9169 | 0.3228 / 0.2429 | 0.5025 |
-| `dense_fp32_hnsw` (`BGE-small`) | 0.7107 / 0.9533 | 0.3434 / 0.3035 | 0.5271 |
-| `rrf_k10` | 0.7344 / 0.9683 | 0.3658 / 0.3101 | 0.5501 |
-| `rrf_k60` *(B0)* | 0.7193 / 0.9683 | 0.3627 / 0.3101 | 0.5410 |
-| `dbsf_a0.5` | 0.7170 / 0.9683 | 0.3588 / 0.3065 | 0.5379 |
-| `cc_minmax_a0.5` *(best static CC)* | **0.7426 / 0.9717** | **0.3661 / 0.3125** | **0.5543** |
-| **`edaf` (overall — honest null vs RRF60)** | 0.7173 / 0.9532 (`p=0.8001`) | 0.3638 / 0.2995 (`p=0.7496`) | 0.5405 |
-| **`edaf` vs single branches** | **`+0.0352` vs BM25 (`p=0.0050`)**, `+0.0065` vs BGE | **`+0.0410` vs BM25 (`p=0.0005`)**, **`+0.0204` vs BGE (`p=0.0055`)** | — |
-| **Rare-Entity `D10` Slice (`RRF60` / `DBSF` / `CC` / `EDAF`)** | `0.8193` / `0.8488` / `0.8675` / **`0.8780`** (`+0.0587` vs RRF60!) | `0.2852` / `0.2753` / `0.2845` / **`0.2927`** (`+0.0075` vs RRF60!) | **EDAF #1 on both `D10`!** |
-
-**Neural Anytime Wall-Clock `1.0×` SLA (`BP-BMM + Neural SQ8 + EDAF`):**
-- `scifact` (`T_SLA = 1.573 ms`): `p99 = 1.572 ms`, `0.80%` violation rate, **`97.98%` nDCG@10 retention**, `0` empties (50%-work budget: `47.16%`, honest `NULL_OR_FAIL`).
-- `nfcorpus` (`T_SLA = 0.897 ms`): `p99 = 0.856 ms`, `0.56%` violation rate, **`100.04%` nDCG@10 retention**, `0` empties (50%-work budget: `92.90%`, honest `NULL_OR_FAIL`).
+| **`scifact` BGE** *(PASS)* | `fp32` (`200`, 0) | 0.7107 | 0.9533 | baseline | — | `7.59 MiB` (`1.00×`) | `0.654 ± 0.182` |
+| | **`sq8`** (`200`, 0) | **0.7106** | **0.9533** | `-0.0002` (`p_HB=1.000`) | — | **`1.90 MiB`** (`3.99×`) | `0.495 ± 0.185` (`1.32×` faster) |
+| | `bq1_no_rescore` (`200`, 0) | 0.6179 | 0.8970 | `-0.0928` (`p_HB=0.0006`) | — | `0.24 MiB` (`31.80×`) | `0.146 ± 0.048` |
+| | **`bq1_sq8_2k`** (`200`, 200) | **0.7105** | 0.9377 | `-0.0002` (`p_HB=1.000`) | — | **`0.24 MiB`** (`31.80×`) | **`0.249 ± 0.135`** (`2.63×` faster) |
+| | **`bq1_sq8_4k`** (`400`, 400) | **0.7106** | **0.9583** | `-0.0002` (`p_HB=1.000`) | `-0.0002` (`p=1.000`) | **`0.24 MiB`** (`31.80×`) | **`0.327 ± 0.015`** (`3.47×` vs `ef400`) |
+| | `fp32_ef400` (`400`, 0) | 0.7107 | 0.9533 | `+0.0000` | baseline | `7.59 MiB` (`1.00×`) | `1.135 ± 0.302` |
+| **`nfcorpus` BGE** *(PASS)* | `fp32` (`200`, 0) | 0.3454 | 0.3046 | baseline | — | `5.32 MiB` (`1.00×`) | `0.434 ± 0.012` |
+| | **`sq8`** (`200`, 0) | **0.3450** | **0.3049** | `-0.0004` (`p_HB=0.451`) | — | **`1.33 MiB`** (`3.99×`) | `0.445 ± 0.046` |
+| | `bq1_no_rescore` (`200`, 0) | 0.2797 | 0.2556 | `-0.0657` (`p_HB=0.0006`) | — | `0.17 MiB` (`31.72×`) | `0.098 ± 0.004` |
+| | **`bq1_sq8_2k`** (`200`, 200) | **0.3398** | 0.2935 | `-0.0055` (`p_HB=0.191`) | — | **`0.17 MiB`** (`31.72×`) | **`0.142 ± 0.059`** (`3.06×` faster) |
+| | **`bq1_sq8_4k`** (`400`, 400) | **0.3431** | **0.3102** | `-0.0023` (`p_HB=0.324`) | `-0.0023` (`p=0.108`) | **`0.17 MiB`** (`31.72×`) | **`0.267 ± 0.023`** (`2.79×` vs `ef400`) |
+| | `fp32_ef400` (`400`, 0) | 0.3454 | 0.3047 | `+0.0000` | baseline | `5.32 MiB` (`1.00×`) | `0.746 ± 0.007` |
+| **`scifact` Local** *(PASS)* | `fp32` / `sq8` (`200`, 0) | 0.4658 / 0.4665 | 0.8028 / 0.8028 | `+0.0007` (`p_HB=0.654`) | — | `5.06` / `1.27 MiB` (`3.99×`) | `0.535 ± 0.136` / `0.517 ± 0.256` |
+| | `bq1_sq8_2k` / `4k` | 0.4558 / 0.4551 | 0.7237 / 0.7677 | `-0.0099` / `-0.0107` (`p_HB=0.632`) | `-0.0163` (`p=0.008`) | `0.16 MiB` (`31.80×`) | `0.205 ± 0.046` / `0.298 ± 0.013` |
+| **`nfcorpus` Local** *(PARTIAL)* | `fp32` / `sq8` (`200`, 0) | 0.2298 / 0.2285 | 0.1954 / 0.1951 | `-0.0013` (`p_HB=0.228`) | — | `3.55` / `0.89 MiB` (`3.99×`) | `0.428 ± 0.121` / `0.459 ± 0.137` |
+| *(BQ1 trade-off)* | `bq1_sq8_2k` / `4k` | 0.1968 / 0.2154 | 0.1377 / 0.1622 | `-0.0330` (`p_HB=0.0006`) / `-0.0144` | `-0.0119` (`p=0.028`) | `0.11 MiB` (`31.72×`) | `0.187 ± 0.026` / `0.275 ± 0.089` |
+| **`fiqa` Local** *(PASS)* | `fp32` / `sq8` (`200`, 0) | 0.1117 / 0.1073 | 0.3317 / 0.3312 | `-0.0044` (`p_HB=0.0154`) | — | `56.29` / `14.07 MiB` (`4.00×`) | `1.409 ± 0.155` / `1.361 ± 0.168` |
+| | `bq1_sq8_2k` / `4k` | 0.0902 / 0.0951 | 0.1777 / 0.2159 | `-0.0215` / `-0.0167` (`p_HB<=0.0027`) | `-0.0173` (`p=0.0002`) | `1.76 MiB` (`31.98×`) | `0.721 ± 0.194` / `1.287 ± 0.093` |
+| **`synth-50k`** *(PASS)* | `fp32` / `sq8` (`200`, 0) | 0.4346 / 0.4296 | 0.7543 / 0.7405 | `-0.0050` (`p_HB=0.402`) | — | `48.83` / `12.21 MiB` (`4.00×`) | `0.621 ± 0.054` / `0.571 ± 0.119` |
+| | `bq1_sq8_2k` / `4k` | **0.4852** / **0.4946** | **0.8323** / **0.8872** | **`+0.0506`** / **`+0.0601`** (`p_HB=0.0006`) | **`+0.0196`** (`p=0.0001`) | `1.53 MiB` (`31.98×`) | `0.273 ± 0.057` / `0.555 ± 0.085` |
 
 ---
 
-## 8. Integrity Checksums (`results/SHA256SUMS.json`)
+## 4. Hypothesis H3 / H6 — Fusion Grid, 5-Variant EDAF Signal Ablation & Tie-Respecting `S_idf` Strata
+
+### 4.1 Complete Comparative Fusion Table Across All 6 Workloads (`nDCG@10` / `Recall@100`)
+
+| Method | `scifact` BGE | `nfcorpus` BGE | `scifact` Local | `nfcorpus` Local | `fiqa` Local | `synth-50k` |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| `lexical_bm25_plus` | 0.6821 / 0.9169 | 0.3228 / 0.2429 | **0.6821** / 0.9169 | 0.3228 / 0.2429 | 0.2448 / 0.5463 | 0.3899 / 0.6000 |
+| `dense_fp32_hnsw` | 0.7107 / 0.9533 | 0.3454 / 0.3046 | 0.4658 / 0.8028 | 0.2298 / 0.1954 | 0.1117 / 0.3317 | **0.4346** / 0.7543 |
+| `rrf_k10` | 0.7344 / 0.9683 | 0.3678 / 0.3094 | 0.6222 / 0.9080 | 0.3041 / 0.2512 | 0.2069 / 0.5299 | 0.3958 / 0.8929 |
+| `rrf_k60` *(B0)* | 0.7183 / 0.9683 | 0.3644 / 0.3094 | 0.5930 / 0.9080 | 0.2964 / 0.2512 | 0.1806 / 0.5299 | 0.3449 / 0.8929 |
+| `dbsf_a0.5` | 0.7170 / 0.9683 | 0.3623 / 0.3067 | 0.6026 / 0.9080 | 0.2897 / 0.2509 | 0.1860 / 0.5320 | 0.3556 / 0.8496 |
+| Best Static `CC` *(oracle)* | **0.7426** (`MM 0.5`) | **0.3679** (`MM 0.5`) | 0.6781 (`MM 0.9`) | **0.3254** (`TMM 0.9`) | **0.2480** (`MM 0.9`) | 0.4032 (`TMM 0.1`) |
+| **`edaf` (zero-ML)** | 0.7174 / 0.9532 | 0.3655 / 0.2994 | 0.6331 / 0.9252 | 0.3081 / 0.2539 | 0.1962 / 0.5217 | 0.3859 / 0.6000 |
+| `EDAF` vs. `RRF(60)` (`p_HB`) | `-0.0010` (`1.000`) | `+0.0012` (`1.000`) | **`+0.0401`** (`0.0016`) | **`+0.0116`** (`0.0028`) | **`+0.0155`** (`0.0006`) | **`+0.0410`** (`0.0006`) |
+| `EDAF` vs. `RRF(10)` (`p_HB`) | `-0.0171` (`0.084`) | `-0.0023` (`1.000`) | `+0.0109` (`0.194`) | `+0.0039` (`0.178`) | `-0.0107` (`0.0020`) | `-0.0099` (`0.0018`) |
+| `EDAF` vs. `BM25+` (`p_HB`) | **`+0.0353`** (`0.011`) | **`+0.0427`** (`0.0006`) | `-0.0490` (`0.0016`) | `-0.0148` (`0.0162`) | `-0.0487` (`0.0006`) | `-0.0040` (`0.0300`) |
+| `EDAF` Overhead `p50` (`% B0`) / `p99` | `9.0 µs` (`2.03%`) / `22.4 µs` | `8.9 µs` (`2.73%`) / `14.9 µs` | `8.7 µs` (`2.12%`) / `11.1 µs` | `8.8 µs` (`4.11%`) / `28.3 µs` | `12.9 µs` (`1.14%`) / `17.3 µs` | `9.2 µs` (`1.55%`) / `19.2 µs` |
+
+### 4.2 Five-Variant `EDAF` Signal Ablation (`C_m` vs. `G_m` vs. `S_idf`)
+
+| Variant | `scifact` BGE | `nfcorpus` BGE | `scifact` Local | `nfcorpus` Local | `fiqa` Local | `synth-50k` |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`edaf_full`** (`w_c=1.0, w_g=0.65, w_i=1.25`) | 0.7174 | 0.3655 | 0.6331 | 0.3081 | **0.1962** | 0.3859 |
+| `edaf_sidf_only` (`w_i=1.25` only) | 0.7171 (`-0.0002`, NS) | 0.3653 (`-0.0002`, NS) | 0.6329 (`-0.0002`, NS) | 0.3069 (`-0.0012`, NS) | 0.1938 (`-0.0024`, **`p_HB=0.0042`**) | 0.3853 (`-0.0006`, NS) |
+| `edaf_cm_gm_no_sidf` (`w_i=0.0`) | 0.7165 (`-0.0009`, NS) | 0.3646 (`-0.0010`, NS) | 0.6109 (`-0.0222`, `p_HB=0.002`) | 0.2963 (`-0.0118`, `p_HB=0.0004`) | 0.1885 (`-0.0077`, `p_HB=0.0042`) | 0.3564 (`-0.0295`, `p_HB=0.0004`) |
+| `edaf_cm_only` (`w_c=1.0` only) | 0.7162 | 0.3652 | 0.6110 | 0.2986 | 0.1878 | 0.3552 |
+| `edaf_gm_only` (`w_g=0.65` only) | 0.7168 | 0.3616 | 0.6109 | 0.2894 | 0.1878 | 0.3549 |
+
+**Diagnostic Finding:** `S_idf(q)` drives `85%–99%` of `EDAF`'s macro gains on asymmetric collections (`scifact`, `nfcorpus`, `synth-50k`), while adding Boltzmann concentration $C_m$ and top-gap dispersion $G_m$ yields a small consistent refinement that reaches Holm-Bonferroni significance on `fiqa` (`+0.0024` over `S_idf`-only, `p_HB = 0.0042`).
+
+### 4.3 Tie-Respecting `S_idf(q)` Strata (`S_max (S_idf=1.0)` Undivided) & `Synth-50K` Intent Slices
+
+| Workload | Stratum (`n`, `[S_idf min, max]`) | Mean $\lambda$ | `RRF(10)` | `RRF(60)` | `DBSF` | `Best CC` | **`EDAF`** | Best Overall Method (All 18) | $\Delta(\text{EDAF}-\text{RRF60})$ (`p_HB`) |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :--- | :---: |
+| **`scifact` BGE** | `S_max` (`n=73`, `[1.000,1.000]`) | `0.756` | 0.8135 | 0.7922 | 0.7999 | 0.8149 | 0.8113 | `cc_minmax_a0.7` (`0.8202`) | `+0.0191 [-0.0117,+0.0581]` (`1.000`) |
+| **`nfcorpus` BGE** | `S_max` (`n=27`, `[1.000,1.000]`) | `0.805` | 0.2439 | 0.2458 | 0.2311 | 0.2440 | **0.2552** | `cc_minmax_a0.9` / **`edaf`** (`0.2552`) | `+0.0094 [-0.0043,+0.0269]` (`1.000`) |
+| **`scifact` Local** | `S_max` (`n=73`, `[1.000,1.000]`) | `0.756` | 0.6886 | 0.6376 | 0.6787 | 0.7998 | 0.7189 | `lexical_bm25_plus` (`0.8054`) | **`+0.0813 [+0.0362,+0.1320]` (`0.0045`)** |
+| **`nfcorpus` Local** | `S3` (`n=84`, `[0.718,0.859]`) | `0.647` | 0.3374 | 0.3244 | 0.3230 | 0.3651 | 0.3483 | `cc_tmm_a0.9` (`0.3651`) | **`+0.0239 [+0.0102,+0.0403]` (`0.0030`)** |
+| | `S_max` (`n=27`, `[1.000,1.000]`) | `0.805` | 0.1886 | 0.1845 | 0.1549 | 0.2170 | 0.2091 | `lexical_bm25_plus` (`0.2196`) | `+0.0247 [+0.0037,+0.0517]` (`0.188`) |
+| **`fiqa` Local** | `S4` (`n=158`, `[0.641,0.952]`) | `0.629` | 0.2273 | 0.1731 | 0.1847 | 0.3072 | 0.2275 | `cc_minmax_a0.9` (`0.3072`) | **`+0.0544 [+0.0331,+0.0770]` (`0.0005`)** |
+| | `S_max` (`n=9`, `[1.000,1.000]`) | `0.753` | 0.1577 | 0.1541 | 0.1792 | 0.2320 | **0.2353** | **`edaf`** (`0.2353`) | `+0.0812 [+0.0000,+0.2174]` (`0.984`) |
+
+**`wandfuse-synth-50k` Full 3-Intent Slice Breakdown (Transparent Rare-Distractor Failure Diagnosis):**
+
+| Intent Slice (`n`) | Mean $S_{\text{idf}}$ | Mean $\lambda$ | `BM25+` | `Dense` | `RRF(10)` | `RRF(60)` (`R@100`) | `DBSF` | `Best CC` | **`EDAF`** (`R@100`) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `exact_entity` (`400`) | `0.920` | `0.722` | 0.9748 | 0.7014 | 0.9219 | 0.8343 (`1.0000`) | 0.8506 | 0.8228 | **0.9593** (`1.0000`) |
+| `hybrid_multi_concept` (`200`) | `0.859` | `0.691` | 0.0000 | 0.3945 | 0.1085 | 0.0313 (`0.9850`) | 0.0561 | 0.3154 | 0.0109 (`1.0000`) |
+| `semantic_paraphrase` (`400`) | `0.859` | **`0.722`** | 0.0000 | 0.1878 | 0.0133 | 0.0123 (`0.7398`) | 0.0105 | 0.0276 | **`0.0000`** (`0.0000`) |
+
+On `semantic_paraphrase` (`40%` of `Synth-50K`), rare bridge/distractor query tokens trigger `S_idf = 0.859` and sharp false BM25+ peaks, pushing `EDAF` to `lambda = 0.722` and collapsing both `nDCG@10` and `Recall@100` to `0.0000` — demonstrating the fundamental failure mode of unsupervised IDF/sharpness routing when rare query terms are non-relevant distractors.
+
+---
+
+## 5. Hypothesis H4 — Active Anytime SLA Controller vs. Controlled Hard-Cutoff Baseline
+
+All 6 workloads run on the unified `BP+BMM + SQ8 HNSW (ef_base = 200, ef_floor = 10) + EDAF` stack. Wall-clock accuracy is coupled to the median-`p99` warm repetition; zero queries trigger the `0.25 ms` floor and zero empty results occur across all 6 workloads.
+
+| Workload (`uncon p95 / p99 ms`) | Budget / SLA | Smooth Ret% (`ef_final`, `ctr%`) | Hard-Cutoff Ret% (`ef_final`) | Smooth `p99` (`median ± IQR`) vs. Hard `p99` | Smooth Viol% (`5%` / `0%`) vs. Hard (`5%`) | Smooth vs. Hard $\Delta$ (`p`) |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: |
+| **`scifact` BGE** (`0.652 / 0.971`) | `work 75%` | **`93.90%`** (`90.6`, `100%`) | `76.23%` (`200.0`) | — | — | **`+0.1268`** (`p=0.0001`) |
+| | `work 50%` | **`47.84%`** (`73.0`, `100%`) | `29.65%` (`200.0`) | — | — | **`+0.1305`** (`p=0.0001`) |
+| | `wall 1.00×` (`0.652ms`) | **`99.59%`** (`100%` ctr) | `99.39%` | `0.518 ± 0.028` vs. `0.614` | **`0.00%` / `0.00%`** vs. `0.40%` | — |
+| | `wall 0.50×` (`0.326ms`) | **`94.27%`** (`100%` ctr) | `91.85%` | `0.342 ± 0.038` vs. `0.379` | **`0.87%` / `1.13%`** vs. `3.73%` | — |
+| **`nfcorpus` BGE** (`0.537 / 0.836`) | `work 75%` | **`99.17%`** (`89.2`, `100%`) | `95.37%` (`200.0`) | — | — | **`+0.0139`** (`p=0.0036`) |
+| | `work 50%` | **`93.56%`** (`73.0`, `100%`) | `87.57%` (`200.0`) | — | — | **`+0.0219`** (`p=0.0003`) |
+| | `wall 1.00×` (`0.537ms`) | **`100.15%`** (`100%` ctr) | `99.49%` | `0.341 ± 0.041` vs. `0.410` | **`0.00%` / `0.00%`** vs. `0.06%` | — |
+| | `wall 0.50×` (`0.268ms`) | `99.20%` (`100%` ctr) | `99.52%` | `0.280 ± 0.046` vs. `0.280` | **`0.99%` / `1.30%`** vs. `1.42%` | — |
+| **`scifact` Local** (`0.646 / 0.934`) | `work 75%` / `50%` | **`92.27%`** / **`44.46%`** | `74.98%` / `28.75%` | — | — | **`+0.1098`** / **`+0.0997`** (`p=0.0001`) |
+| | `wall 1.00×` / `0.50×` | `97.37%` / **`91.89%`** | `99.08%` / `91.71%` | `0.525` / `0.325` vs. `0.618` / `0.389` | **`0.00%` / `0.73%`** vs. `0.27%` / `4.00%` | — |
+| **`nfcorpus` Local** (`0.813 / 0.942`) | `work 75%` / `50%` | **`99.65%`** / **`93.73%`** | `94.98%` / `87.36%` | — | — | **`+0.0144`** / **`+0.0196`** (`p<=0.0009`) |
+| | `wall 1.00×` / `0.50×` | `99.46%` / `98.38%` | `99.93%` / `99.34%` | `0.372` / `0.311` vs. `0.530` / `0.343` | **`0.00%` / `0.19%`** vs. `0.12%` / `0.43%` | — |
+| **`fiqa` Local** (`2.117 / 2.511`) | `work 75%` / `50%` | **`96.78%`** / **`73.29%`** | `87.91%` / `55.24%` | — | — | **`+0.0173`** / **`+0.0352`** (`p=0.0001`) |
+| | `wall 1.00×` (`2.117ms`) | **`99.76%`** (`99.1%` ctr) | `99.01%` | `1.364 ± 0.071` vs. `1.907` | **`0.06%` / `0.06%`** vs. `0.19%` | — |
+| | `wall 0.50×` (`1.059ms`) | **`92.85%`** (`100%` ctr) | `89.58%` | `0.946 ± 0.123` vs. `1.004` | **`0.09%` / `0.22%`** vs. `0.25%` | — |
+| **`synth-50k`** (`1.215 / 1.593`) | `work 50%` / `25%` | `98.23%` / **`99.55%`** | `98.55%` / `95.93%` | — | — | `-0.0012` / **`+0.0140`** (`p=0.0001`) |
+| *(H4 PASS)* | `wall 1.00×` (`1.215ms`) | **`98.67%`** (`90.4%` ctr) | `96.00%` | `0.800 ± 0.014` vs. `1.115` | **`0.06%` / `0.06%`** vs. `0.10%` | — |
+| | `wall 0.75×` (`0.911ms`) | **`97.03%`** (`99.9%` ctr) | `86.18%` | `0.685 ± 0.023` vs. `0.867` | **`0.00%` / `0.00%`** vs. `0.14%` | — |
+| | `wall 0.50×` (`0.607ms`) | **`80.84%`** (`100%` ctr) | `70.38%` | `0.548 ± 0.040` vs. `0.613` | **`0.26%` / `0.30%`** vs. `0.54%` | — |
+
+---
+
+## 6. Integrity Checksums (`results/SHA256SUMS.json`)
 
 | Artifact | SHA-256 |
 | :--- | :--- |
-| `results/baseline_receipt.json` | `53c7d25257618991f74935412412dd702c29310912e82988b910ca664ad508db` |
-| `results/HYPOTHESIS_LOG.jsonl` | `0a78b97ca17c73a20306d36b78489cf57b78296c41c57e540bbd6804c3c02a5b` |
-| `results/track_r_bp_report.json` | `fafe8734400726ae7fbe1921288670933a66d7b14becc14df3fc021d1cf97f7d` |
-| `results/track_r_neural_report.json` | `cc83eade152c9f7341bed0f04d543d2d17e313ec875a7f6f52c42726aa0d2d20` |
-| `results/track_r_report.json` | `b74dfec2061c5222b3eea845fce6ac7248efa57aa0b55fad71075b15d5bcf8cc` |
-| `results/track_s_report.json` | `f40c5adf7d2a7a74765b8e9b6933e47911a12d7167319f5911628bdeee0d773e` |
+| `results/HYPOTHESIS_LOG.jsonl` | `6beea58158000885ed7697355c6f68324b2b4ec9df3790f35c2a92ff961af34a` |
+| `results/baseline_receipt.json` | `e653a4dd14d2f1957c605d3bc3e06958b69af490dfacf33e690ce86ad48f5d34` |
+| `results/track_r_bp_report.json` | `55f88b9e8449dbbc7966ce866b6d6c67e1f5c2831db762c6732f5784f88fd857` |
+| `results/track_r_neural_report.json` | `9c0e9fde69abe299003304dee69b00b90dc40bb0489eb2a17b3edf255d499609` |
+| `results/track_r_report.json` | `1fee836a0624df8d1e5eecefa54813aad21f37f215a283a8865e7e7b0a0febdb` |
+| `results/track_s_report.json` | `b9b72efbc543257f52cf4ff071ecc20483395b8e9310f4520d715c2d7c20ca89` |

@@ -102,4 +102,51 @@ fn anytime_sla_tightest_budgets_never_panic_or_return_empty() {
             );
         }
     }
+
+    // Gate 6 P0-1 regression: smooth anytime genuinely contracts ef_eff < ef_base at K=100, ef=200,
+    // while hard_cutoff_only=true keeps ef_eff == ef_base until abrupt cutoff.
+    let smooth_cfg = HybridSearchConfig {
+        top_k: 100,
+        candidate_depth: 100,
+        lexical_mode: LexicalSearchMode::BlockMaxMaxScore,
+        ef_search_override: None,
+        fusion: FusionStrategy::Edaf(EdafConfig::default()),
+        anytime: AnytimeConfig {
+            mode: wandfuse_core::anytime::BudgetMode::WorkUnits {
+                lex_budget: 100,
+                vec_budget: 64,
+            },
+            check_interval: 8,
+            hnsw_ef_floor: Some(10),
+            hard_cutoff_only: false,
+            ..AnytimeConfig::default()
+        },
+    };
+    let hard_cfg = HybridSearchConfig {
+        anytime: AnytimeConfig {
+            hard_cutoff_only: true,
+            ..smooth_cfg.anytime.clone()
+        },
+        ..smooth_cfg.clone()
+    };
+    let mut smooth_contracted = 0usize;
+    let mut hard_contracted = 0usize;
+    for q in &ds.queries {
+        let qv = emb.encode(&q.text);
+        let r_s = index.search(&q.text, &qv, &smooth_cfg, &mut scratch);
+        let r_h = index.search(&q.text, &qv, &hard_cfg, &mut scratch);
+        assert!(!r_s.hits.is_empty() && !r_h.hits.is_empty());
+        if r_s.anytime.ef_contracted {
+            smooth_contracted += 1;
+        }
+        if r_h.anytime.ef_contracted {
+            hard_contracted += 1;
+        }
+    }
+    assert!(
+        smooth_contracted > ds.queries.len() / 2,
+        "expected majority of queries to contract ef_eff, got {smooth_contracted}/{}",
+        ds.queries.len()
+    );
+    assert_eq!(hard_contracted, 0);
 }

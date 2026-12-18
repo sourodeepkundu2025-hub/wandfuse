@@ -111,7 +111,7 @@ enum Commands {
         #[arg(long, default_value = "onnx_bge_small_en_v1_5")]
         model_backend: String,
         /// Enable Recursive Graph Bisection (BP) docID reordering + Block-Max MaxScore.
-        #[arg(long, default_value_t = false)]
+        #[arg(long, default_value_t = true)]
         bp_reorder: bool,
         #[arg(long)]
         out_json: PathBuf,
@@ -135,13 +135,15 @@ enum Commands {
         #[arg(long, default_value = "results")]
         out_dir: PathBuf,
     },
-    /// Execute H5 Recursive Graph Bisection (BP) docID reordering ablation on Track R BEIR datasets.
+    /// Execute H5 Recursive Graph Bisection (BP) docID reordering ablation on Track R BEIR + optional Synth-50K.
     BpSweep {
         #[arg(long)]
         beir_root: PathBuf,
         #[arg(long, default_value = "scifact,nfcorpus,fiqa")]
         beir_datasets: String,
-        #[arg(long, default_value_t = 5)]
+        #[arg(long, default_value_t = true)]
+        include_synth_50k: bool,
+        #[arg(long, default_value_t = 7)]
         timed_reps: usize,
         #[arg(long, default_value = "results")]
         out_dir: PathBuf,
@@ -590,6 +592,7 @@ fn run(cli: Cli) -> Result<(), String> {
         Commands::BpSweep {
             beir_root,
             beir_datasets,
+            include_synth_50k,
             timed_reps,
             out_dir,
         } => {
@@ -630,9 +633,37 @@ fn run(cli: Cli) -> Result<(), String> {
                 reports.push(rep);
             }
 
+            if include_synth_50k {
+                eprintln!("[wandfuse] H5 BP Sweep generating wandfuse-synth-50k...");
+                let ds = generate_synth_dataset(
+                    "wandfuse-synth-50k",
+                    SynthConfig {
+                        num_docs: 50_000,
+                        num_queries: 1000,
+                        ..SynthConfig::default()
+                    },
+                );
+                let rep = run_bp_ablation(&ds, &cfg);
+                eprintln!(
+                    "[wandfuse] H5 synth-50k done | {} | best={} p50={:.2}x p95={:.2}x | saved={:.1}% ({:.2}x) | log_gap=-{:.1}% | bp_build={:.0}ms | RSS={:.1} MiB",
+                    rep.hypothesis_verdict,
+                    rep.best_bp_mode,
+                    rep.best_bp_p50_speedup,
+                    rep.best_bp_p95_speedup,
+                    rep.payload_bytes_saved_pct,
+                    rep.payload_compression_ratio,
+                    rep.log_gap_reduction_pct,
+                    rep.bp_build_ms,
+                    rep.peak_rss_mib
+                );
+                let h5_entry = extract_h5_log(&rep);
+                log_lines.push(serde_json::to_string(&h5_entry).map_err(|e| e.to_string())?);
+                reports.push(rep);
+            }
+
             let bundle = BpSweepBundle {
-                experiment_id: "h5_bp_docid_reordering".to_string(),
-                dataset_track: "real_public_beir".to_string(),
+                experiment_id: "h5_bp_docid_reordering_v0_3_interleaved".to_string(),
+                dataset_track: "real_public_beir_and_synth_50k".to_string(),
                 datasets: reports,
             };
             fs::write(
@@ -697,6 +728,26 @@ fn run(cli: Cli) -> Result<(), String> {
                 log_lines.push(serde_json::to_string(&h6_entry).map_err(|e| e.to_string())?);
                 reports.push(rep);
             }
+
+            let baseline_path = out_dir.join("baseline_receipt.json");
+            let mut merged_baselines = if baseline_path.exists() {
+                fs::read_to_string(&baseline_path)
+                    .ok()
+                    .and_then(|s| serde_json::from_str::<Vec<BaselineReceipt>>(&s).ok())
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            for r in &reports {
+                merged_baselines
+                    .retain(|existing| existing.experiment_id != r.baseline_b0.experiment_id);
+                merged_baselines.push(r.baseline_b0.clone());
+            }
+            fs::write(
+                &baseline_path,
+                serde_json::to_string_pretty(&merged_baselines).map_err(|e| e.to_string())?,
+            )
+            .map_err(|e| e.to_string())?;
 
             let bundle = TrackRBundle {
                 dataset_track: "real_public_beir_neural".to_string(),

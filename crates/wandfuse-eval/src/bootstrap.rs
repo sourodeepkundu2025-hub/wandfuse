@@ -1,7 +1,9 @@
-//! Paired query-unit bootstrap significance testing (`B = 2,000`, seed `42`).
+//! Paired query-unit bootstrap significance testing (`B = 10,000`, seed `42`) with
+//! two-sided paired sign-flip randomization p-values and Holm-Bonferroni multiplicity control.
 //!
 //! Computes exact point delta, 95% percentile bootstrap confidence interval `[ci_low, ci_high]`,
-//! and two-sided paired sign-flip randomization `p`-value, strictly preserving null/negative results.
+//! two-sided paired sign-flip randomization `p`-value, and optional step-down Holm-Bonferroni
+//! adjusted `p`-value, strictly preserving null/negative results.
 
 use serde::{Deserialize, Serialize};
 use wandfuse_core::SplitMix64;
@@ -21,6 +23,8 @@ pub struct BootstrapComparison {
     pub ci_low_95: f64,
     pub ci_high_95: f64,
     pub p_value_two_sided: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub p_value_holm_bonferroni: Option<f64>,
     pub verdict: String,
 }
 
@@ -50,6 +54,7 @@ pub fn paired_bootstrap(
             ci_low_95: 0.0,
             ci_high_95: 0.0,
             p_value_two_sided: 1.0,
+            p_value_holm_bonferroni: None,
             verdict: "null_or_inconclusive".to_string(),
         };
     }
@@ -123,7 +128,39 @@ pub fn paired_bootstrap(
         ci_low_95,
         ci_high_95,
         p_value_two_sided,
+        p_value_holm_bonferroni: None,
         verdict: verdict.to_string(),
+    }
+}
+
+/// Exact step-down Holm-Bonferroni family-wise error rate adjustment over a vector of raw p-values.
+pub fn holm_bonferroni_adjust(p_values: &[f64]) -> Vec<f64> {
+    let m = p_values.len();
+    if m == 0 {
+        return Vec::new();
+    }
+    let mut order: Vec<usize> = (0..m).collect();
+    order.sort_by(|&a, &b| p_values[a].total_cmp(&p_values[b]).then_with(|| a.cmp(&b)));
+
+    let mut adjusted = vec![1.0_f64; m];
+    let mut running_max = 0.0_f64;
+    for (rank, &idx) in order.iter().enumerate() {
+        let mult = (m - rank) as f64;
+        let scaled = (p_values[idx] * mult).clamp(0.0, 1.0);
+        if scaled > running_max {
+            running_max = scaled;
+        }
+        adjusted[idx] = running_max;
+    }
+    adjusted
+}
+
+/// Apply Holm-Bonferroni adjustment in-place to a family of [`BootstrapComparison`] records.
+pub fn apply_holm_bonferroni(comps: &mut [&mut BootstrapComparison]) {
+    let raw: Vec<f64> = comps.iter().map(|c| c.p_value_two_sided).collect();
+    let adj = holm_bonferroni_adjust(&raw);
+    for (c, p_adj) in comps.iter_mut().zip(adj) {
+        c.p_value_holm_bonferroni = Some(p_adj);
     }
 }
 
@@ -147,5 +184,15 @@ mod tests {
         let null_res = paired_bootstrap("b0", "null", "nDCG@10", &base, &null_cand, 2000, 42);
         assert!(null_res.ci_low_95 <= 0.0 && null_res.ci_high_95 >= 0.0);
         assert_eq!(null_res.verdict, "null_or_inconclusive");
+    }
+
+    #[test]
+    fn holm_bonferroni_step_down_matches_exact_formula() {
+        let p = [0.004, 0.04, 0.015, 0.20];
+        let adj = holm_bonferroni_adjust(&p);
+        assert!((adj[0] - 0.016).abs() < 1e-12);
+        assert!((adj[2] - 0.045).abs() < 1e-12);
+        assert!((adj[1] - 0.080).abs() < 1e-12);
+        assert!((adj[3] - 0.200).abs() < 1e-12);
     }
 }

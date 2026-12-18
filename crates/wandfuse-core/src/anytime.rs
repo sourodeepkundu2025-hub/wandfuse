@@ -38,8 +38,16 @@ pub struct AnytimeConfig {
     pub wand_ramp_start: f32,
     /// Maximum WAND threshold escalation multiplier `gamma` (spec default = 1.35).
     pub wand_gamma_max: f32,
-    /// Elapsed budget fraction at which HNSW starts shrinking `ef_eff` toward `k`.
+    /// Elapsed budget fraction at which HNSW starts shrinking `ef_eff` toward `hnsw_ef_floor` (or `k`).
     pub hnsw_shrink_start: f32,
+    /// Optional explicit lower floor for HNSW `ef_eff` contraction (e.g. final output `K_out = 10`
+    /// when candidate depth `K_cand = 100` and `ef_base = 200`). When `None`, defaults to `k`.
+    #[serde(default)]
+    pub hnsw_ef_floor: Option<usize>,
+    /// Controlled ablation flag: when `true`, disables smooth `gamma(r)` escalation and `ef_eff(r)`
+    /// beam contraction, stopping abruptly only at `ratio >= 1.0`.
+    #[serde(default)]
+    pub hard_cutoff_only: bool,
 }
 
 impl Default for AnytimeConfig {
@@ -50,6 +58,8 @@ impl Default for AnytimeConfig {
             wand_ramp_start: 0.70,
             wand_gamma_max: 1.35,
             hnsw_shrink_start: 0.40,
+            hnsw_ef_floor: None,
+            hard_cutoff_only: false,
         }
     }
 }
@@ -89,7 +99,9 @@ pub struct AnytimeTelemetry {
     pub lex_work_units: u64,
     pub vec_work_units: u64,
     pub max_gamma_used: f32,
+    pub ef_base: usize,
     pub final_ef_eff: usize,
+    pub ef_contracted: bool,
     pub elapsed_us: u64,
 }
 
@@ -106,7 +118,9 @@ pub struct AnytimeController {
     vec_clipped: bool,
     cached_gamma: f32,
     max_gamma_used: f32,
+    ef_base: usize,
     final_ef_eff: usize,
+    ef_contracted: bool,
 }
 
 impl AnytimeController {
@@ -122,7 +136,9 @@ impl AnytimeController {
             vec_clipped: false,
             cached_gamma: 1.0,
             max_gamma_used: 1.0,
+            ef_base: 0,
             final_ef_eff: 0,
+            ef_contracted: false,
         }
     }
 
@@ -137,7 +153,9 @@ impl AnytimeController {
 
     pub fn begin_vec(&mut self, ef_base: usize) {
         self.vec_start = Some(Instant::now());
+        self.ef_base = ef_base;
         self.final_ef_eff = ef_base;
+        self.ef_contracted = false;
     }
 
     /// Record one lexical work unit (pivot/block evaluation step).
@@ -155,11 +173,16 @@ impl AnytimeController {
         let ratio = self.lex_elapsed_ratio();
         if ratio >= 1.0 {
             self.lex_clipped = true;
-            self.cached_gamma = self.config.wand_gamma_max;
-            if self.cached_gamma > self.max_gamma_used {
-                self.max_gamma_used = self.cached_gamma;
+            if !self.config.hard_cutoff_only {
+                self.cached_gamma = self.config.wand_gamma_max;
+                if self.cached_gamma > self.max_gamma_used {
+                    self.max_gamma_used = self.cached_gamma;
+                }
             }
             return (true, self.cached_gamma);
+        }
+        if self.config.hard_cutoff_only {
+            return (false, 1.0);
         }
         let gamma = if ratio <= self.config.wand_ramp_start {
             1.0
@@ -184,23 +207,40 @@ impl AnytimeController {
             self.final_ef_eff = ef_base;
             return (false, ef_base);
         }
+        let ef_floor = self
+            .config
+            .hnsw_ef_floor
+            .unwrap_or(k)
+            .clamp(1, ef_base.max(1));
         let interval = self.config.check_interval.max(1) as u64;
         if self.vec_work % interval != 0 {
-            return (self.vec_clipped, self.final_ef_eff.max(k));
+            return (self.vec_clipped, self.final_ef_eff.max(ef_floor));
         }
         let ratio = self.vec_elapsed_ratio();
         if ratio >= 1.0 {
             self.vec_clipped = true;
-            self.final_ef_eff = k;
-            return (true, k);
+            if !self.config.hard_cutoff_only {
+                self.final_ef_eff = ef_floor;
+                if ef_floor < ef_base {
+                    self.ef_contracted = true;
+                }
+            }
+            return (true, self.final_ef_eff);
+        }
+        if self.config.hard_cutoff_only {
+            self.final_ef_eff = ef_base;
+            return (false, ef_base);
         }
         let ef_eff = if ratio <= self.config.hnsw_shrink_start {
             ef_base
         } else {
             let r_rem = (1.0 - ratio).clamp(0.0, 1.0);
             let scaled = (ef_base as f32 * r_rem).floor() as usize;
-            scaled.max(k)
+            scaled.clamp(ef_floor, ef_base)
         };
+        if ef_eff < ef_base {
+            self.ef_contracted = true;
+        }
         self.final_ef_eff = ef_eff;
         (false, ef_eff)
     }
@@ -292,7 +332,9 @@ impl AnytimeController {
             lex_work_units: self.lex_work,
             vec_work_units: self.vec_work,
             max_gamma_used: self.max_gamma_used,
+            ef_base: self.ef_base,
             final_ef_eff: self.final_ef_eff,
+            ef_contracted: self.ef_contracted,
             elapsed_us: self.start.elapsed().as_micros() as u64,
         }
     }
@@ -313,6 +355,8 @@ mod tests {
             wand_ramp_start: 0.70,
             wand_gamma_max: 1.35,
             hnsw_shrink_start: 0.40,
+            hnsw_ef_floor: None,
+            hard_cutoff_only: false,
         });
         ctrl.begin_lex();
 
@@ -373,5 +417,48 @@ mod tests {
         assert_eq!(ef_at_30, 64);
         assert!((10..64).contains(&ef_at_70));
         assert!(stopped);
+        assert!(ctrl.finish().ef_contracted);
+    }
+
+    #[test]
+    fn hnsw_ef_contracts_with_k100_ef200_and_hard_cutoff_stays_flat() {
+        // Gate 6 P0-1 regression: K_cand=100, ef_base=200 with hnsw_ef_floor=Some(10)
+        let mut smooth = AnytimeController::new(AnytimeConfig {
+            mode: BudgetMode::WorkUnits {
+                lex_budget: 100,
+                vec_budget: 100,
+            },
+            check_interval: 10,
+            hnsw_ef_floor: Some(10),
+            hard_cutoff_only: false,
+            ..AnytimeConfig::default()
+        });
+        smooth.begin_vec(200);
+        let mut hard = AnytimeController::new(AnytimeConfig {
+            mode: BudgetMode::WorkUnits {
+                lex_budget: 100,
+                vec_budget: 100,
+            },
+            check_interval: 10,
+            hnsw_ef_floor: Some(10),
+            hard_cutoff_only: true,
+            ..AnytimeConfig::default()
+        });
+        hard.begin_vec(200);
+
+        let mut smooth_at_70 = 0;
+        let mut hard_at_70 = 0;
+        for step in 1..=100 {
+            let (_, es) = smooth.step_vec(100, 200);
+            let (_, eh) = hard.step_vec(100, 200);
+            if step == 70 {
+                smooth_at_70 = es;
+                hard_at_70 = eh;
+            }
+        }
+        assert_eq!(smooth_at_70, 60);
+        assert_eq!(hard_at_70, 200);
+        assert!(smooth.finish().ef_contracted);
+        assert!(!hard.finish().ef_contracted);
     }
 }
