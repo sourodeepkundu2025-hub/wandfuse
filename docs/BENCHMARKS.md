@@ -118,11 +118,74 @@ Tested on `BMW + SQ8 HNSW + EDAF` across 5 deterministic work budgets (`100%..25
 
 ---
 
-## 6. Integrity Checksums (`results/SHA256SUMS.json`)
+## 6. Hypothesis H5 — Pure-Rust Recursive Graph Bisection (`BP`) DocID Reordering & Block-Max MaxScore (`BMM`)
+
+Sourced verbatim from [`results/track_r_bp_report.json`](../results/track_r_bp_report.json). Compares 5 exact top-10 lexical modes (`0.00e0` max score diff across all `1,271 / 1,271` real BEIR queries) under identical `B = 128` block-compressed postings.
+
+| Dataset | Payload Bytes (Unsorted -> BP) | Log-Gap Red. | BP Build | Mode | Exact Top-10 | Avg Blocks Decoded / Skipped | Posting Eval Red. | `p50` (ms) | `p95` (ms) | `p99` (ms) | `p50` / `p95` / `p99` Speedup |
+| :--- | :---: | :---: | :---: | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`scifact`** | `1,050,690 -> 1,033,264` (`-1.66%`) | **`-13.72%`** | `2,953 ms` | `unsorted_exhaustive` | 300/300 | `30.2` / `0.0` | `1.00×` | 0.582 | 1.280 | 1.672 | `1.00×` / `1.00×` / `1.00×` |
+| *(43.8 MiB)* | | | | `unsorted_bmw` | 300/300 | `29.6` / `0.2` | `8.58×` | 0.907 | 3.174 | 4.642 | `0.64×` / `0.40×` / `0.36×` |
+| | | | | `unsorted_bmm` | 300/300 | `28.0` / `1.3` | `3.55×` | 0.076 | 0.230 | 0.323 | `7.65×` / `5.58×` / `5.17×` |
+| | | | | `bp_bmw` | 300/300 | `27.8` / `0.9` | `7.96×` | 0.116 | 0.391 | 0.517 | **`5.01×` / `3.27×` / `3.24×`** |
+| | | | | **`bp_bmm`** | **300/300** | **`25.5` / `1.8`** | `3.45×` | **0.084** | **0.282** | **0.390** | **`6.97×` / `4.54×` / `4.29×`** |
+| **`nfcorpus`** | `783,820 -> 777,970` (`-0.75%`) | **`-5.75%`** | `452 ms` | `unsorted_exhaustive` | 323/323 | `5.8` / `0.0` | `1.00×` | 0.013 | 0.074 | 0.125 | `1.00×` / `1.00×` / `1.00×` |
+| *(34.6 MiB)* | | | | `unsorted_bmw` | 323/323 | `5.6` / `0.0` | `3.66×` | 0.019 | 0.070 | 0.111 | `0.71×` / `1.06×` / `1.13×` |
+| | | | | `bp_bmw` | 323/323 | `5.5` / `0.1` | `3.76×` | 0.016 | 0.066 | 0.094 | `0.84×` / `1.12×` / `1.33×` |
+| | | | | **`bp_bmm`** | **323/323** | **`5.3` / `0.2`** | `2.69×` | **0.012** | **0.046** | **0.065** | **`1.06×` / `1.59×` / `1.92×`** |
+| **`fiqa` (57.6K)** | `6,774,888 -> 6,621,201` (`-2.27%`) | **`-14.75%`** | `8,968 ms` | `unsorted_exhaustive` | 648/648 | `162.0` / `0.0` | `1.00×` | 0.299 | 0.833 | 1.748 | `1.00×` / `1.00×` / `1.00×` |
+| *(174.6 MiB)* | | | | `unsorted_bmw` | 648/648 | `158.9` / `2.5` | `15.01×` | 0.530 | 1.854 | 2.658 | `0.56×` / `0.45×` / `0.66×` |
+| | | | | `bp_bmw` | 648/648 | `145.8` / **`13.9`** | **`16.48×`** | 0.483 | 1.778 | 2.446 | `0.62×` / `0.47×` / `0.71×` |
+| | | | | **`bp_bmm`** | **648/648** | **`119.5` / `34.7`** | `3.74×` | **0.320** | **1.048** | **1.378** | `0.93×` / `0.79×` / **`1.27×`** |
+
+**H5 Diagnosis:** Pure-Rust BP reordering monotonically reduces Dhulipala log-gap bits on all 3 BEIR corpora (`-5.75%` to `-14.75%`), boosts `fiqa` BMW skipped blocks **`5.56×`** (`2.5 -> 13.9`) and `bp_bmm` skipped blocks to **`34.7`/query** (`1.27×` `p99` speedup, `2.03×` faster than v0.1 `unsorted_bmw`), and paired with `BMM` achieves **`6.97×` `p50` / `4.54×` `p95`** on `scifact` and **`1.59×` `p95` / `1.92×` `p99`** on `nfcorpus`.
+
+---
+
+## 7. Hypothesis H6 — Track R-Neural (`Xenova/bge-small-en-v1.5`, 384-d ONNX + BP-Reordered BM25+)
+
+Sourced verbatim from [`results/track_r_neural_report.json`](../results/track_r_neural_report.json) (`"model_backend": "onnx_bge_small_en_v1_5"`, 384-d CLS L2-normalized embeddings, `5-rep` warm latency, `B = 2,000` paired bootstrap seed `42`).
+
+### 7.1 Neural 384-d Quantized HNSW (`H2` PASS on Both Real BEIR Datasets)
+
+| Dataset (Peak RSS) | Tier | Dense nDCG@10 | Dense R@100 | Hybrid EDAF nDCG@10 | Dense `p50` / `p95` (ms) | Nav RAM Compression | Dense Point $\Delta$ vs FP32 |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`scifact`** (`86.3 MiB`) | `fp32` | 0.7107 | 0.9533 | 0.7173 | `0.771` / `1.975` | `1.00×` | baseline |
+| *(PASS)* | **`sq8`** | **0.7106** | **0.9533** | **0.7174** | **`0.340` / `0.873`** (`2.26×` faster) | **`3.99×`** | **`-0.0001`** |
+| | `bq1_no_rescore` | 0.6179 | 0.8937 | 0.7011 | `0.103` / `0.258` | **`31.80×`** | `-0.0928` |
+| | **`bq1_sq8_4k_rescore`** | **0.7078** | **0.9227** | **0.7087** | **`0.243` / `0.877`** (`2.25×` faster) | **`31.80×`** | **`-0.0029`** |
+| **`nfcorpus`** (`65.1 MiB`) | `fp32` | 0.3434 | 0.3035 | 0.3638 | `0.729` / `2.445` | `1.00×` | baseline |
+| *(PASS)* | **`sq8`** | **0.3430** | **0.3039** | **0.3637** | **`0.199` / `0.752`** (`3.25×` faster) | **`3.99×`** | **`-0.0004`** |
+| | `bq1_no_rescore` | 0.2802 | 0.2576 | 0.3476 | `0.073` / `0.108` | **`31.72×`** | `-0.0632` |
+| | **`bq1_sq8_4k_rescore`** | **0.3392** | **0.2844** | **0.3624** | **`0.241` / `0.807`** (`3.03×` faster) | **`31.72×`** | **`-0.0042`** |
+
+### 7.2 Neural Hybrid Fusion & Rare-Entity `D10` Decile Analysis (`BM25+` + `BGE-small-en-v1.5`)
+
+| Method / Slice | `scifact` nDCG@10 / R@100 | `nfcorpus` nDCG@10 / R@100 | Macro nDCG@10 |
+| :--- | :---: | :---: | :---: |
+| `lexical_bm25_plus` | 0.6821 / 0.9169 | 0.3228 / 0.2429 | 0.5025 |
+| `dense_fp32_hnsw` (`BGE-small`) | 0.7107 / 0.9533 | 0.3434 / 0.3035 | 0.5271 |
+| `rrf_k10` | 0.7344 / 0.9683 | 0.3658 / 0.3101 | 0.5501 |
+| `rrf_k60` *(B0)* | 0.7193 / 0.9683 | 0.3627 / 0.3101 | 0.5410 |
+| `dbsf_a0.5` | 0.7170 / 0.9683 | 0.3588 / 0.3065 | 0.5379 |
+| `cc_minmax_a0.5` *(best static CC)* | **0.7426 / 0.9717** | **0.3661 / 0.3125** | **0.5543** |
+| **`edaf` (overall — honest null vs RRF60)** | 0.7173 / 0.9532 (`p=0.8001`) | 0.3638 / 0.2995 (`p=0.7496`) | 0.5405 |
+| **`edaf` vs single branches** | **`+0.0352` vs BM25 (`p=0.0050`)**, `+0.0065` vs BGE | **`+0.0410` vs BM25 (`p=0.0005`)**, **`+0.0204` vs BGE (`p=0.0055`)** | — |
+| **Rare-Entity `D10` Slice (`RRF60` / `DBSF` / `CC` / `EDAF`)** | `0.8193` / `0.8488` / `0.8675` / **`0.8780`** (`+0.0587` vs RRF60!) | `0.2852` / `0.2753` / `0.2845` / **`0.2927`** (`+0.0075` vs RRF60!) | **EDAF #1 on both `D10`!** |
+
+**Neural Anytime Wall-Clock `1.0×` SLA (`BP-BMM + Neural SQ8 + EDAF`):**
+- `scifact` (`T_SLA = 1.573 ms`): `p99 = 1.572 ms`, `0.80%` violation rate, **`97.98%` nDCG@10 retention**, `0` empties (50%-work budget: `47.16%`, honest `NULL_OR_FAIL`).
+- `nfcorpus` (`T_SLA = 0.897 ms`): `p99 = 0.856 ms`, `0.56%` violation rate, **`100.04%` nDCG@10 retention**, `0` empties (50%-work budget: `92.90%`, honest `NULL_OR_FAIL`).
+
+---
+
+## 8. Integrity Checksums (`results/SHA256SUMS.json`)
 
 | Artifact | SHA-256 |
 | :--- | :--- |
 | `results/baseline_receipt.json` | `53c7d25257618991f74935412412dd702c29310912e82988b910ca664ad508db` |
-| `results/HYPOTHESIS_LOG.jsonl` | `b22d6eb6fa756caf94da672f19b5e849bd394b1c0d38f139cc81e2269acb891a` |
+| `results/HYPOTHESIS_LOG.jsonl` | `0a78b97ca17c73a20306d36b78489cf57b78296c41c57e540bbd6804c3c02a5b` |
+| `results/track_r_bp_report.json` | `fafe8734400726ae7fbe1921288670933a66d7b14becc14df3fc021d1cf97f7d` |
+| `results/track_r_neural_report.json` | `cc83eade152c9f7341bed0f04d543d2d17e313ec875a7f6f52c42726aa0d2d20` |
 | `results/track_r_report.json` | `b74dfec2061c5222b3eea845fce6ac7248efa57aa0b55fad71075b15d5bcf8cc` |
 | `results/track_s_report.json` | `f40c5adf7d2a7a74765b8e9b6933e47911a12d7167319f5911628bdeee0d773e` |

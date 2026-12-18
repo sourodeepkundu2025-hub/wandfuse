@@ -1,7 +1,9 @@
-//! Exact & SLA-tightened Block-Max WAND dynamic-pruning top-K iterator
-//! alongside an exact exhaustive BM25+ baseline (`B0`) over the same posting lists.
+//! Exact & SLA-tightened Block-Max WAND (`BMW`) and Block-Max MaxScore (`BMM`)
+//! dynamic-pruning top-K iterators, plus Recursive Graph Bisection (`BP`) docID reordering
+//! and an exact exhaustive BM25+ baseline (`B0`) over the same block-compressed postings.
 
 use crate::anytime::AnytimeController;
+use crate::bm25_wand::bp_reorder::{compute_bp_reordering, BpConfig, BpReorderResult};
 use crate::bm25_wand::postings::{DecodedBlock, PostingList};
 use crate::bm25_wand::scorer::{Bm25Params, Bm25Scorer};
 use crate::tokenizer::Analyzer;
@@ -17,8 +19,11 @@ const EXACT_EPS: f32 = 1e-5;
 pub enum LexicalSearchMode {
     /// Exhaustive TAAT scan over every posting in all query term lists (`B0` baseline).
     ExhaustiveBm25Plus,
-    /// Exact or SLA-tightened Block-Max WAND dynamic block-pruning iterator (`H1`/`H4`).
+    /// Classic Ding & Suel (SIGIR 2011) exact / SLA-tightened Block-Max WAND iterator.
     BlockMaxWand,
+    /// Mallia et al. (SIGIR 2019) exact / SLA-tightened Block-Max MaxScore iterator
+    /// (essential/non-essential split eliminating multi-term cursor ping-ponging).
+    BlockMaxMaxScore,
 }
 
 /// Statistics returned from a single lexical search call.
@@ -35,7 +40,7 @@ pub struct Bm25SearchStats {
 }
 
 /// Min-heap entry ordering worst top-K element on top so `peek()` is the eviction threshold.
-/// Canonical order: higher score wins; ties broken by LOWER `doc_id`.
+/// Canonical order: higher score wins; ties broken by LOWER external `doc_id`.
 #[derive(Debug, Clone, Copy)]
 struct HeapEntry {
     score: f32,
@@ -64,7 +69,7 @@ impl Ord for HeapEntry {
     }
 }
 
-/// Reusable scratch memory for zero-allocation exhaustive BM25+ and Block-Max WAND queries.
+/// Reusable scratch memory for zero-allocation exhaustive BM25+, BMW, and BMM queries.
 #[derive(Debug, Clone, Default)]
 pub struct LexicalScratch {
     acc_scores: Vec<f64>,
@@ -72,7 +77,7 @@ pub struct LexicalScratch {
     dirty_docs: Vec<u32>,
     stamp: u32,
     block_buf: DecodedBlock,
-    /// Reusable per-term decoded block buffers for BMW (keeps `WandCursor` <= 48 bytes!).
+    /// Reusable per-term decoded block buffers (keeps `WandCursor` <= 48 bytes).
     wand_bufs: Vec<DecodedBlock>,
 }
 
@@ -113,8 +118,6 @@ impl LexicalScratch {
 }
 
 /// Compact (48-byte) cursor over a single term's block-compressed posting list.
-/// Decoded blocks live externally in `LexicalScratch::wand_bufs[buf_slot]`, so
-/// cursor reordering never copies 1 KB block arrays.
 #[derive(Clone, Copy)]
 struct WandCursor<'a> {
     list: &'a PostingList,
@@ -178,6 +181,20 @@ impl<'a> WandCursor<'a> {
             (0.0, meta.first_doc_id - 1)
         } else {
             (meta.block_max_score * self.q_tf, meta.last_doc_id)
+        }
+    }
+
+    /// Skip the entire current block in O(1) without decoding it.
+    #[inline]
+    fn skip_current_block(&mut self, blocks_skipped: &mut u64) {
+        let next_b = (self.block_idx as usize) + 1;
+        self.block_idx = next_b as u32;
+        self.in_block_idx = 0;
+        *blocks_skipped += 1;
+        if next_b < self.list.blocks.len() {
+            self.cur_doc = self.list.blocks[next_b].first_doc_id;
+        } else {
+            self.cur_doc = DOC_EXHAUSTED;
         }
     }
 
@@ -294,7 +311,7 @@ impl<'a> WandCursor<'a> {
     }
 }
 
-/// Block-Max WAND BM25+ inverted index.
+/// Block-Max WAND / Block-Max MaxScore BM25+ inverted index with optional BP docID reordering.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InvertedIndex {
     pub analyzer: Analyzer,
@@ -305,22 +322,46 @@ pub struct InvertedIndex {
     pub postings: Vec<PostingList>,
     /// Document lengths aligned 1-to-1 with internal `doc_id: 0..num_docs`.
     pub doc_lens: Vec<u32>,
+    /// Optional mapping from BP-reordered internal `doc_id` -> original corpus `doc_id`.
+    #[serde(default)]
+    pub internal_to_external: Option<Vec<u32>>,
     /// Runtime term -> term_id lookup map (rebuilt deterministically on load; skipped in canonical hash).
     #[serde(skip)]
     term_to_id: HashMap<String, usize>,
 }
 
 impl InvertedIndex {
-    /// Build a deterministic inverted index from documents in canonical `0..N` order.
+    /// Build a deterministic inverted index in original canonical `0..N` docID order.
     pub fn build<S: AsRef<str>>(docs: &[S], analyzer: Analyzer, params: Bm25Params) -> Self {
+        let (idx, _) = Self::build_internal(docs, analyzer, params, None);
+        idx
+    }
+
+    /// Build a deterministic inverted index after Recursive Graph Bisection (BP) docID reordering.
+    pub fn build_with_bp_reorder<S: AsRef<str>>(
+        docs: &[S],
+        analyzer: Analyzer,
+        params: Bm25Params,
+        bp_cfg: BpConfig,
+    ) -> (Self, BpReorderResult) {
+        let (idx, bp_opt) = Self::build_internal(docs, analyzer, params, Some(bp_cfg));
+        (idx, bp_opt.expect("bp_cfg was Some"))
+    }
+
+    fn build_internal<S: AsRef<str>>(
+        docs: &[S],
+        analyzer: Analyzer,
+        params: Bm25Params,
+        bp_cfg: Option<BpConfig>,
+    ) -> (Self, Option<BpReorderResult>) {
         let num_docs = docs.len() as u32;
-        let mut doc_lens = Vec::with_capacity(docs.len());
+        let mut orig_doc_lens = Vec::with_capacity(docs.len());
         let mut total_len: u64 = 0;
         let mut raw_postings: BTreeMap<String, Vec<(u32, u32)>> = BTreeMap::new();
 
         for (doc_id, text) in docs.iter().enumerate() {
             let (tfs, dl) = analyzer.term_frequencies(text.as_ref());
-            doc_lens.push(dl);
+            orig_doc_lens.push(dl);
             total_len += dl as u64;
             for (term, tf) in tfs {
                 raw_postings
@@ -337,25 +378,51 @@ impl InvertedIndex {
         };
         let scorer = Bm25Scorer::new(params, num_docs, avgdl);
 
-        let mut vocab = Vec::with_capacity(raw_postings.len());
-        let mut postings = Vec::with_capacity(raw_postings.len());
-        let mut term_to_id = HashMap::with_capacity(raw_postings.len());
+        let raw_terms: Vec<String> = raw_postings.keys().cloned().collect();
+        let mut raw_lists: Vec<Vec<(u32, u32)>> = raw_postings.into_values().collect();
 
-        for (term_id, (term, plist)) in raw_postings.into_iter().enumerate() {
+        let (doc_lens, internal_to_external, bp_res) = if let Some(cfg) = bp_cfg {
+            let bp = compute_bp_reordering(docs.len(), &raw_lists, cfg);
+            let mut reordered_lens = vec![0u32; docs.len()];
+            for (new_id, &old_id) in bp.new_to_old.iter().enumerate() {
+                reordered_lens[new_id] = orig_doc_lens[old_id as usize];
+            }
+            // Remap every posting list to new BP docIDs and sort strictly ascending
+            for plist in &mut raw_lists {
+                for entry in plist.iter_mut() {
+                    entry.0 = bp.old_to_new[entry.0 as usize];
+                }
+                plist.sort_unstable_by_key(|&(d, _)| d);
+            }
+            let map = bp.new_to_old.clone();
+            (reordered_lens, Some(map), Some(bp))
+        } else {
+            (orig_doc_lens, None, None)
+        };
+
+        let mut vocab = Vec::with_capacity(raw_terms.len());
+        let mut postings = Vec::with_capacity(raw_lists.len());
+        let mut term_to_id = HashMap::with_capacity(raw_terms.len());
+
+        for (term_id, (term, plist)) in raw_terms.into_iter().zip(raw_lists).enumerate() {
             let compressed = PostingList::build(&plist, &doc_lens, &scorer);
             term_to_id.insert(term.clone(), term_id);
             vocab.push(term);
             postings.push(compressed);
         }
 
-        Self {
-            analyzer,
-            scorer,
-            vocab,
-            postings,
-            doc_lens,
-            term_to_id,
-        }
+        (
+            Self {
+                analyzer,
+                scorer,
+                vocab,
+                postings,
+                doc_lens,
+                internal_to_external,
+                term_to_id,
+            },
+            bp_res,
+        )
     }
 
     pub fn rebuild_lookup(&mut self) {
@@ -374,11 +441,32 @@ impl InvertedIndex {
         self.vocab.len()
     }
 
+    pub fn is_bp_reordered(&self) -> bool {
+        self.internal_to_external.is_some()
+    }
+
+    /// Compressed varint posting payload bytes (excluding block headers & vocab).
+    pub fn postings_payload_bytes(&self) -> usize {
+        self.postings.iter().map(|p| p.payload.len()).sum()
+    }
+
     pub fn memory_bytes(&self) -> usize {
         let postings_bytes: usize = self.postings.iter().map(PostingList::memory_bytes).sum();
         let vocab_bytes: usize = self.vocab.iter().map(|s| s.len() + 24).sum();
         let dl_bytes = self.doc_lens.len() * std::mem::size_of::<u32>();
-        postings_bytes + vocab_bytes + dl_bytes
+        let map_bytes = self
+            .internal_to_external
+            .as_ref()
+            .map_or(0, |m| m.len() * std::mem::size_of::<u32>());
+        postings_bytes + vocab_bytes + dl_bytes + map_bytes
+    }
+
+    #[inline]
+    fn to_external_doc_id(&self, internal_doc_id: u32) -> u32 {
+        match &self.internal_to_external {
+            Some(map) => map[internal_doc_id as usize],
+            None => internal_doc_id,
+        }
     }
 
     pub fn parse_query_terms(&self, query: &str) -> Vec<(usize, u32)> {
@@ -392,7 +480,7 @@ impl InvertedIndex {
         out
     }
 
-    /// Unified lexical search entry point supporting both exhaustive BM25+ and Block-Max WAND.
+    /// Unified lexical search supporting Exhaustive BM25+, Block-Max WAND, and Block-Max MaxScore.
     pub fn search(
         &self,
         query: &str,
@@ -433,6 +521,9 @@ impl InvertedIndex {
             }
             LexicalSearchMode::BlockMaxWand => {
                 self.search_bmw(&q_terms, k, controller, scratch, &mut stats)
+            }
+            LexicalSearchMode::BlockMaxMaxScore => {
+                self.search_bmm(&q_terms, k, controller, scratch, &mut stats)
             }
         };
 
@@ -477,7 +568,58 @@ impl InvertedIndex {
         let mut heap: BinaryHeap<HeapEntry> = BinaryHeap::with_capacity(k + 1);
         for &doc_id in &scratch.dirty_docs {
             let score = scratch.acc_scores[doc_id as usize] as f32;
-            push_top_k(&mut heap, k, score, doc_id);
+            let ext_id = self.to_external_doc_id(doc_id);
+            push_top_k(&mut heap, k, score, ext_id);
+        }
+        finalize_heap(heap)
+    }
+
+    /// Shared single-term block-max fast path used by both BMW and BMM.
+    fn search_single_term(
+        &self,
+        c: WandCursor<'_>,
+        k: usize,
+        controller: &mut AnytimeController,
+        bufs: &mut [DecodedBlock],
+        stats: &mut Bm25SearchStats,
+    ) -> Vec<(u32, f32)> {
+        let mut heap: BinaryHeap<HeapEntry> = BinaryHeap::with_capacity(k + 1);
+        let mut gamma = 1.0_f32;
+        let weight = c.list.idf * c.q_tf;
+        let n_blocks = c.list.blocks.len();
+        for b in 0..n_blocks {
+            let meta = &c.list.blocks[b];
+            let heap_full = heap.len() == k;
+            if heap_full {
+                let raw = heap.peek().map_or(0.0, |e| e.score);
+                let thr = if gamma <= 1.0 {
+                    (raw - EXACT_EPS).max(0.0)
+                } else {
+                    raw * gamma
+                };
+                if meta.block_max_score * c.q_tf < thr {
+                    stats.blocks_skipped += 1;
+                    continue;
+                }
+            }
+            let (stop, next_gamma) = controller.step_lex();
+            gamma = next_gamma;
+            if stop {
+                break;
+            }
+            let buf = &mut bufs[0];
+            c.list.decode_block(b, buf);
+            stats.blocks_decoded += 1;
+            for i in 0..buf.len {
+                let doc_id = buf.doc_ids[i];
+                let tf = buf.tfs[i];
+                let s = self
+                    .scorer
+                    .term_score(weight, tf, self.doc_lens[doc_id as usize]);
+                stats.postings_evaluated += 1;
+                let ext_id = self.to_external_doc_id(doc_id);
+                push_top_k(&mut heap, k, s, ext_id);
+            }
         }
         finalize_heap(heap)
     }
@@ -506,48 +648,8 @@ impl InvertedIndex {
         if cursors.is_empty() {
             return Vec::new();
         }
-
-        // Single-term fast path: iterate blocks with block-max pruning directly!
         if cursors.len() == 1 {
-            let c = cursors[0];
-            let mut heap: BinaryHeap<HeapEntry> = BinaryHeap::with_capacity(k + 1);
-            let mut gamma = 1.0_f32;
-            let weight = c.list.idf * c.q_tf;
-            let n_blocks = c.list.blocks.len();
-            for b in 0..n_blocks {
-                let meta = &c.list.blocks[b];
-                let heap_full = heap.len() == k;
-                if heap_full {
-                    let raw = heap.peek().map_or(0.0, |e| e.score);
-                    let thr = if gamma <= 1.0 {
-                        (raw - EXACT_EPS).max(0.0)
-                    } else {
-                        raw * gamma
-                    };
-                    if meta.block_max_score * c.q_tf < thr {
-                        stats.blocks_skipped += 1;
-                        continue;
-                    }
-                }
-                let (stop, next_gamma) = controller.step_lex();
-                gamma = next_gamma;
-                if stop {
-                    break;
-                }
-                let buf = &mut bufs[0];
-                c.list.decode_block(b, buf);
-                stats.blocks_decoded += 1;
-                for i in 0..buf.len {
-                    let doc_id = buf.doc_ids[i];
-                    let tf = buf.tfs[i];
-                    let s = self
-                        .scorer
-                        .term_score(weight, tf, self.doc_lens[doc_id as usize]);
-                    stats.postings_evaluated += 1;
-                    push_top_k(&mut heap, k, s, doc_id);
-                }
-            }
-            return finalize_heap(heap);
+            return self.search_single_term(cursors[0], k, controller, bufs, stats);
         }
 
         sort_cursors(&mut cursors);
@@ -637,7 +739,6 @@ impl InvertedIndex {
                 );
                 sift_right(&mut cursors, best_i);
                 skip_streak += 1;
-                // Only charge real work units on block decode or every 32 pure metadata skips
                 if decoded || skip_streak >= 32 {
                     skip_streak = 0;
                     let (stop, next_gamma) = controller.step_lex();
@@ -667,7 +768,8 @@ impl InvertedIndex {
                     stats.postings_evaluated += 1;
                     c.next_posting(bufs, &mut stats.blocks_decoded);
                 }
-                push_top_k(&mut heap, k, doc_score as f32, pivot_doc);
+                let ext_id = self.to_external_doc_id(pivot_doc);
+                push_top_k(&mut heap, k, doc_score as f32, ext_id);
                 sort_cursors(&mut cursors);
             } else {
                 let mut best_i = 0usize;
@@ -686,6 +788,213 @@ impl InvertedIndex {
                 );
                 sift_right(&mut cursors, best_i);
                 if decoded {
+                    let (stop, next_gamma) = controller.step_lex();
+                    gamma = next_gamma;
+                    if stop {
+                        break;
+                    }
+                }
+            }
+        }
+
+        finalize_heap(heap)
+    }
+
+    /// Exact & SLA-tightened Block-Max MaxScore (`BMM`, Mallia et al. SIGIR 2019).
+    ///
+    /// Partitions terms into non-essential (`0..first_ess`, never decoded unless an essential
+    /// candidate passes local block-max checks) and essential (`first_ess..m`), eliminating
+    /// cursor ping-ponging on long 6–25 term natural-language queries.
+    fn search_bmm(
+        &self,
+        q_terms: &[(usize, u32)],
+        k: usize,
+        controller: &mut AnytimeController,
+        scratch: &mut LexicalScratch,
+        stats: &mut Bm25SearchStats,
+    ) -> Vec<(u32, f32)> {
+        scratch.ensure_wand_bufs(q_terms.len());
+        let bufs = &mut scratch.wand_bufs;
+
+        let mut cursors: Vec<WandCursor<'_>> = Vec::with_capacity(q_terms.len());
+        for &(tid, q_tf) in q_terms {
+            let pl = &self.postings[tid];
+            if !pl.blocks.is_empty() {
+                let slot = cursors.len() as u16;
+                cursors.push(WandCursor::new(pl, q_tf, slot));
+            }
+        }
+        let m = cursors.len();
+        if m == 0 {
+            return Vec::new();
+        }
+        if m == 1 {
+            return self.search_single_term(cursors[0], k, controller, bufs, stats);
+        }
+
+        // Sort cursors ASCENDING by `list_max` (common low-IDF terms first -> become non-essential first)
+        cursors.sort_by(|a, b| a.list_max.total_cmp(&b.list_max));
+
+        let mut prefix_max = Vec::with_capacity(m);
+        let mut acc = 0.0_f32;
+        for c in &cursors {
+            acc += c.list_max;
+            prefix_max.push(acc);
+        }
+
+        let mut heap: BinaryHeap<HeapEntry> = BinaryHeap::with_capacity(k + 1);
+        let mut gamma = 1.0_f32;
+        let mut first_ess = 0usize;
+        let mut bm_stack = [0.0_f32; 64];
+        let mut skip_streak = 0u32;
+
+        loop {
+            let heap_full = heap.len() == k;
+            let raw_threshold = if heap_full {
+                heap.peek().map_or(0.0, |e| e.score)
+            } else {
+                0.0
+            };
+            let threshold = if heap_full {
+                if gamma <= 1.0 {
+                    (raw_threshold - EXACT_EPS).max(0.0)
+                } else {
+                    raw_threshold * gamma
+                }
+            } else {
+                0.0
+            };
+
+            if heap_full {
+                while first_ess < m && prefix_max[first_ess] < threshold {
+                    first_ess += 1;
+                }
+                if first_ess >= m {
+                    break;
+                }
+            }
+
+            // Single-essential block-level skip: skip whole cold blocks of `cursors[m - 1]` in O(1)
+            if heap_full && first_ess + 1 == m {
+                let c_e = &mut cursors[m - 1];
+                if c_e.cur_doc == DOC_EXHAUSTED {
+                    break;
+                }
+                let non_ess_max = if first_ess > 0 {
+                    prefix_max[first_ess - 1]
+                } else {
+                    0.0
+                };
+                while c_e.cur_doc != DOC_EXHAUSTED && c_e.in_block_idx == 0 {
+                    let meta = &c_e.list.blocks[c_e.block_idx as usize];
+                    if meta.block_max_score * c_e.q_tf + non_ess_max < threshold {
+                        c_e.skip_current_block(&mut stats.blocks_skipped);
+                    } else {
+                        break;
+                    }
+                }
+                if c_e.cur_doc == DOC_EXHAUSTED {
+                    break;
+                }
+            }
+
+            // Pick minimum docID among essential cursors `first_ess..m`
+            let mut min_doc = DOC_EXHAUSTED;
+            for c in &cursors[first_ess..m] {
+                if c.cur_doc < min_doc {
+                    min_doc = c.cur_doc;
+                }
+            }
+            if min_doc == DOC_EXHAUSTED {
+                break;
+            }
+            stats.wand_pivots += 1;
+
+            // Score all essential cursors positioned at `min_doc` and advance them by 1
+            let dl = self.doc_lens[min_doc as usize];
+            let mut doc_score = 0.0_f64;
+            for c in &mut cursors[first_ess..m] {
+                if c.cur_doc == min_doc {
+                    let tf = c.current_tf(bufs, &mut stats.blocks_decoded);
+                    let weight = c.list.idf * c.q_tf;
+                    doc_score += self.scorer.term_score(weight, tf, dl) as f64;
+                    stats.postings_evaluated += 1;
+                    c.next_posting(bufs, &mut stats.blocks_decoded);
+                }
+            }
+
+            // Filter via global + local non-essential Block-Max upper bounds (ZERO non-essential decoding!)
+            let mut survived = true;
+            if first_ess > 0 {
+                let non_ess_global = prefix_max[first_ess - 1];
+                if heap_full && (doc_score as f32) + non_ess_global < threshold {
+                    survived = false;
+                } else {
+                    let use_stack = first_ess <= bm_stack.len();
+                    let mut non_ess_bm_sum = 0.0_f32;
+                    if heap_full {
+                        for i in 0..first_ess {
+                            let (bm, _) = cursors[i].shallow_block_max(min_doc);
+                            non_ess_bm_sum += bm;
+                            if use_stack {
+                                bm_stack[i] = bm;
+                            }
+                        }
+                        if (doc_score as f32) + non_ess_bm_sum < threshold {
+                            survived = false;
+                        }
+                    }
+
+                    if survived {
+                        let mut rem_bm = if heap_full {
+                            non_ess_bm_sum
+                        } else {
+                            non_ess_global
+                        };
+                        for i in (0..first_ess).rev() {
+                            let bm_i = if heap_full && use_stack {
+                                bm_stack[i]
+                            } else {
+                                cursors[i].list_max
+                            };
+                            if heap_full && bm_i == 0.0 {
+                                continue;
+                            }
+                            cursors[i].advance_to(
+                                min_doc,
+                                bufs,
+                                &mut stats.blocks_decoded,
+                                &mut stats.blocks_skipped,
+                            );
+                            if cursors[i].cur_doc == min_doc {
+                                let tf = cursors[i].current_tf(bufs, &mut stats.blocks_decoded);
+                                let weight = cursors[i].list.idf * cursors[i].q_tf;
+                                doc_score += self.scorer.term_score(weight, tf, dl) as f64;
+                                stats.postings_evaluated += 1;
+                            }
+                            rem_bm -= bm_i;
+                            if heap_full && (doc_score as f32) + rem_bm < threshold {
+                                survived = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if survived {
+                let ext_id = self.to_external_doc_id(min_doc);
+                push_top_k(&mut heap, k, doc_score as f32, ext_id);
+                skip_streak = 0;
+                let (stop, next_gamma) = controller.step_lex();
+                gamma = next_gamma;
+                if stop {
+                    break;
+                }
+            } else {
+                skip_streak += 1;
+                if skip_streak >= 32 {
+                    skip_streak = 0;
                     let (stop, next_gamma) = controller.step_lex();
                     gamma = next_gamma;
                     if stop {
@@ -750,7 +1059,7 @@ mod tests {
     use crate::anytime::AnytimeConfig;
 
     #[test]
-    fn bmw_matches_exhaustive_on_small_corpus() {
+    fn bmw_and_bmm_match_exhaustive_on_small_corpus() {
         let docs = vec![
             "rust hybrid search bm25 block max wand dynamic pruning",
             "vector quantization hnsw scalar binary hamming distance",
@@ -770,6 +1079,7 @@ mod tests {
         ] {
             let mut c1 = AnytimeController::new(AnytimeConfig::unconstrained());
             let mut c2 = AnytimeController::new(AnytimeConfig::unconstrained());
+            let mut c3 = AnytimeController::new(AnytimeConfig::unconstrained());
             let (exact, _) = idx.search(
                 q,
                 3,
@@ -778,10 +1088,20 @@ mod tests {
                 &mut scratch,
             );
             let (bmw, _) = idx.search(q, 3, LexicalSearchMode::BlockMaxWand, &mut c2, &mut scratch);
+            let (bmm, _) = idx.search(
+                q,
+                3,
+                LexicalSearchMode::BlockMaxMaxScore,
+                &mut c3,
+                &mut scratch,
+            );
             assert_eq!(exact.len(), bmw.len());
-            for (e, b) in exact.iter().zip(bmw.iter()) {
+            assert_eq!(exact.len(), bmm.len());
+            for ((e, b), m) in exact.iter().zip(bmw.iter()).zip(bmm.iter()) {
                 assert_eq!(e.0, b.0);
+                assert_eq!(e.0, m.0);
                 assert!((e.1 - b.1).abs() < 1e-6);
+                assert!((e.1 - m.1).abs() < 1e-6);
             }
         }
     }

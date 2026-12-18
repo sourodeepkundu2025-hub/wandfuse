@@ -8,13 +8,16 @@ use crate::embedder::{
 };
 use crate::latency::{benchmark_5rep_warm, percentile_sorted_f64, LatencyReport, PeakRssTracker};
 use crate::metrics::{evaluate_rankings, IrEvalResult, IrMetrics};
+use crate::neural_loader::PrecomputedEmbeddings;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 use std::time::{Duration, Instant};
 use wandfuse_core::anytime::{AnytimeConfig, AnytimeController, BudgetMode};
-use wandfuse_core::bm25_wand::{Bm25Params, InvertedIndex, LexicalScratch, LexicalSearchMode};
+use wandfuse_core::bm25_wand::{
+    Bm25Params, BpConfig, InvertedIndex, LexicalScratch, LexicalSearchMode,
+};
 use wandfuse_core::fusion::{
     fuse_rankings, ConvexConfig, ConvexNorm, DbsfConfig, EdafConfig, FusionContext, FusionStrategy,
     RrfConfig,
@@ -250,8 +253,21 @@ pub struct HypothesisLogEntry {
     pub secondary_metric: f64,
 }
 
-/// Execute the full frozen-baseline `B0` + `H1..H4` `/autoresearch` suite on one dataset.
+/// Execute the full frozen-baseline `B0` + `H1..H4` `/autoresearch` suite on one dataset
+/// using the deterministic local embedder.
 pub fn run_full_ablation(dataset: &EvalDataset, cfg: &SuiteConfig) -> DatasetAblationReport {
+    run_full_ablation_with_embeddings(dataset, cfg, None, false)
+}
+
+/// Execute the full frozen-baseline `B0` + `H1..H4` / `H6` ablation suite using either
+/// precomputed real neural embeddings (`Track R-Neural`) or the deterministic local embedder,
+/// with optional Recursive Graph Bisection (`BP`) docID reordering + Block-Max MaxScore (`BMM`).
+pub fn run_full_ablation_with_embeddings(
+    dataset: &EvalDataset,
+    cfg: &SuiteConfig,
+    embeddings_override: Option<&PrecomputedEmbeddings>,
+    use_bp_reorder: bool,
+) -> DatasetAblationReport {
     let mut rss = PeakRssTracker::new();
     let analyzer = Analyzer::default();
     let doc_ids: Vec<String> = dataset.docs.iter().map(|d| d.id.clone()).collect();
@@ -259,35 +275,69 @@ pub fn run_full_ablation(dataset: &EvalDataset, cfg: &SuiteConfig) -> DatasetAbl
     let query_ids: Vec<String> = dataset.queries.iter().map(|q| q.id.clone()).collect();
     let query_texts: Vec<String> = dataset.queries.iter().map(|q| q.text.clone()).collect();
 
-    // 1. Fit deterministic local embedder and encode docs + queries
-    let t_emb = Instant::now();
-    let embedder = DeterministicLocalEmbedder::fit(
-        &doc_texts,
-        analyzer.clone(),
-        EmbedderConfig {
-            dim: cfg.embedder_dim,
-            ..EmbedderConfig::default()
-        },
-    );
-    let doc_vecs = embedder.encode_batch(&doc_texts);
-    let query_vecs: Vec<Vec<f32>> = query_texts.iter().map(|q| embedder.encode(q)).collect();
-    let embed_fit_encode_ms = t_emb.elapsed().as_secs_f64() * 1000.0;
+    // 1. Obtain dense embeddings (either precomputed ONNX neural or fitted deterministic local)
+    let mut merged_sha256s = dataset.file_sha256s.clone();
+    let (doc_vecs, query_vecs, active_dim, model_backend, embedder_recipe, embed_fit_encode_ms) =
+        if let Some(pre) = embeddings_override {
+            for (k, v) in &pre.file_sha256s {
+                merged_sha256s.insert(k.clone(), v.clone());
+            }
+            (
+                pre.doc_vecs.clone(),
+                pre.query_vecs.clone(),
+                pre.dim,
+                pre.model_backend.clone(),
+                pre.model_card.clone(),
+                0.0_f64,
+            )
+        } else {
+            let t_emb = Instant::now();
+            let embedder = DeterministicLocalEmbedder::fit(
+                &doc_texts,
+                analyzer.clone(),
+                EmbedderConfig {
+                    dim: cfg.embedder_dim,
+                    ..EmbedderConfig::default()
+                },
+            );
+            let dv = embedder.encode_batch(&doc_texts);
+            let qv: Vec<Vec<f32>> = query_texts.iter().map(|q| embedder.encode(q)).collect();
+            let dt = t_emb.elapsed().as_secs_f64() * 1000.0;
+            (
+                dv,
+                qv,
+                cfg.embedder_dim,
+                MODEL_BACKEND_LOCAL.to_string(),
+                EMBEDDER_RECIPE.to_string(),
+                dt,
+            )
+        };
     rss.sample();
 
-    // 2. Build inverted index (shared by B0 exhaustive and H1 BMW)
+    // 2. Build inverted index (with optional BP docID reordering)
     let t_lex = Instant::now();
-    let lexical = InvertedIndex::build(&doc_texts, analyzer.clone(), cfg.bm25_params);
+    let lexical = if use_bp_reorder {
+        let (idx, _bp) = InvertedIndex::build_with_bp_reorder(
+            &doc_texts,
+            analyzer.clone(),
+            cfg.bm25_params,
+            BpConfig::default(),
+        );
+        idx
+    } else {
+        InvertedIndex::build(&doc_texts, analyzer.clone(), cfg.bm25_params)
+    };
     let lexical_build_ms = t_lex.elapsed().as_secs_f64() * 1000.0;
+    let fast_lex_mode = if use_bp_reorder {
+        LexicalSearchMode::BlockMaxMaxScore
+    } else {
+        LexicalSearchMode::BlockMaxWand
+    };
     rss.sample();
 
     // 3. Build FP32 HNSW (baseline dense index)
     let t_fp32 = Instant::now();
-    let hnsw_fp32 = HnswIndex::build(
-        &doc_vecs,
-        cfg.embedder_dim,
-        QuantMode::Fp32,
-        cfg.hnsw_config,
-    );
+    let hnsw_fp32 = HnswIndex::build(&doc_vecs, active_dim, QuantMode::Fp32, cfg.hnsw_config);
     let fp32_build_ms = t_fp32.elapsed().as_secs_f64() * 1000.0;
     rss.sample();
 
@@ -331,14 +381,14 @@ pub fn run_full_ablation(dataset: &EvalDataset, cfg: &SuiteConfig) -> DatasetAbl
     rss.sample();
 
     let baseline_b0 = BaselineReceipt {
-        experiment_id: format!("b0_{}", dataset.name),
+        experiment_id: format!("b0_{}_{}", dataset.name, model_backend),
         dataset_name: dataset.name.clone(),
         dataset_track: dataset.track.as_str().to_string(),
-        model_backend: MODEL_BACKEND_LOCAL.to_string(),
-        embedder_recipe: EMBEDDER_RECIPE.to_string(),
+        model_backend: model_backend.clone(),
+        embedder_recipe: embedder_recipe.clone(),
         num_docs: dataset.docs.len(),
         num_queries: dataset.queries.len(),
-        dataset_sha256s: dataset.file_sha256s.clone(),
+        dataset_sha256s: merged_sha256s.clone(),
         index_logical_hash: index_logical_hash.clone(),
         config_sha256,
         baseline_metrics: b0_eval.macro_avg,
@@ -375,13 +425,10 @@ pub fn run_full_ablation(dataset: &EvalDataset, cfg: &SuiteConfig) -> DatasetAbl
             &mut lex_scratch,
         );
         let mut c2_10 = AnytimeController::new(AnytimeConfig::unconstrained());
-        let (bmw10, bmw10_st) = hybrid_fp32.lexical.search(
-            qt,
-            h1_k,
-            LexicalSearchMode::BlockMaxWand,
-            &mut c2_10,
-            &mut lex_scratch,
-        );
+        let (bmw10, bmw10_st) =
+            hybrid_fp32
+                .lexical
+                .search(qt, h1_k, fast_lex_mode, &mut c2_10, &mut lex_scratch);
 
         tot_blocks_exh += exh10_st.blocks_decoded;
         tot_blocks_bmw += bmw10_st.blocks_decoded;
@@ -415,13 +462,10 @@ pub fn run_full_ablation(dataset: &EvalDataset, cfg: &SuiteConfig) -> DatasetAbl
             &mut lex_scratch,
         );
         let mut c2 = AnytimeController::new(AnytimeConfig::unconstrained());
-        let (bmw_hits, bmw_st) = hybrid_fp32.lexical.search(
-            qt,
-            cfg.top_k,
-            LexicalSearchMode::BlockMaxWand,
-            &mut c2,
-            &mut lex_scratch,
-        );
+        let (bmw_hits, bmw_st) =
+            hybrid_fp32
+                .lexical
+                .search(qt, cfg.top_k, fast_lex_mode, &mut c2, &mut lex_scratch);
 
         query_s_idfs.push(bmw_st.query_idf_specificity);
         query_tmax_lex.push(bmw_st.theoretical_max_score);
@@ -471,7 +515,7 @@ pub fn run_full_ablation(dataset: &EvalDataset, cfg: &SuiteConfig) -> DatasetAbl
             let _ = hybrid_fp32.lexical.search(
                 &query_texts[qi],
                 h1_k,
-                LexicalSearchMode::BlockMaxWand,
+                fast_lex_mode,
                 &mut c,
                 &mut lex_scratch,
             );
@@ -560,7 +604,7 @@ pub fn run_full_ablation(dataset: &EvalDataset, cfg: &SuiteConfig) -> DatasetAbl
 
     // Build and evaluate SQ8 (keep for H4 too!)
     let t_sq8 = Instant::now();
-    let hnsw_sq8 = HnswIndex::build(&doc_vecs, cfg.embedder_dim, QuantMode::Sq8, cfg.hnsw_config);
+    let hnsw_sq8 = HnswIndex::build(&doc_vecs, active_dim, QuantMode::Sq8, cfg.hnsw_config);
     let sq8_build_ms = t_sq8.elapsed().as_secs_f64() * 1000.0;
     rss.sample();
     let (_, sq8_dense_eval, sq8_hyb_eval, sq8_dense_lat) = eval_hnsw_tier(
@@ -614,7 +658,7 @@ pub fn run_full_ablation(dataset: &EvalDataset, cfg: &SuiteConfig) -> DatasetAbl
     let t_bq = Instant::now();
     let mut hnsw_bq = HnswIndex::build(
         &doc_vecs,
-        cfg.embedder_dim,
+        active_dim,
         QuantMode::Bq1 {
             rescore_tier: Bq1RescoreTier::None,
             rescore_factor: 1,
@@ -981,7 +1025,7 @@ pub fn run_full_ablation(dataset: &EvalDataset, cfg: &SuiteConfig) -> DatasetAbl
     let uncon_cfg = HybridSearchConfig {
         top_k: cfg.top_k,
         candidate_depth: cfg.top_k,
-        lexical_mode: LexicalSearchMode::BlockMaxWand,
+        lexical_mode: fast_lex_mode,
         ef_search_override: None,
         fusion: FusionStrategy::Edaf(cfg.edaf_config),
         anytime: AnytimeConfig::unconstrained(),
@@ -1191,11 +1235,11 @@ pub fn run_full_ablation(dataset: &EvalDataset, cfg: &SuiteConfig) -> DatasetAbl
     DatasetAblationReport {
         dataset_name: dataset.name.clone(),
         dataset_track: dataset.track.as_str().to_string(),
-        model_backend: MODEL_BACKEND_LOCAL.to_string(),
-        embedder_recipe: EMBEDDER_RECIPE.to_string(),
+        model_backend,
+        embedder_recipe,
         num_docs: dataset.docs.len(),
         num_queries: dataset.queries.len(),
-        dataset_sha256s: dataset.file_sha256s.clone(),
+        dataset_sha256s: merged_sha256s,
         index_logical_hash,
         embed_fit_encode_ms,
         lexical_build_ms,
@@ -1438,6 +1482,364 @@ pub fn extract_hypothesis_log(report: &DatasetAblationReport) -> Vec<HypothesisL
             secondary_metric: report.h4_anytime_sla.unconstrained_p99_ms,
         },
     ]
+}
+
+/// Single lexical execution mode benchmark inside the H5 BP reordering ablation.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BpModeBenchmark {
+    pub mode_name: String,
+    pub bp_reordered: bool,
+    pub exact_top10_matches: usize,
+    pub total_queries: usize,
+    pub max_top10_score_diff: f32,
+    pub ndcg_at_10: f64,
+    pub avg_blocks_decoded: f64,
+    pub avg_blocks_skipped: f64,
+    pub avg_postings_evaluated: f64,
+    pub posting_reduction_ratio: f64,
+    pub latency: LatencyReport,
+    pub p50_speedup_vs_unsorted_exh: f64,
+    pub p95_speedup_vs_unsorted_exh: f64,
+    pub p99_speedup_vs_unsorted_exh: f64,
+}
+
+/// Complete H5 Recursive Graph Bisection (BP) docID reordering report for one dataset.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BpDatasetReport {
+    pub dataset_name: String,
+    pub dataset_track: String,
+    pub num_docs: usize,
+    pub num_queries: usize,
+    pub dataset_sha256s: BTreeMap<String, String>,
+    pub unsorted_payload_bytes: usize,
+    pub bp_payload_bytes: usize,
+    pub payload_compression_ratio: f64,
+    pub payload_bytes_saved_pct: f64,
+    pub initial_log_gap_bits: f64,
+    pub reordered_log_gap_bits: f64,
+    pub log_gap_reduction_pct: f64,
+    pub bp_build_ms: f64,
+    pub peak_rss_mib: f64,
+    pub modes: Vec<BpModeBenchmark>,
+    pub best_bp_mode: String,
+    pub best_bp_p95_speedup: f64,
+    pub best_bp_p50_speedup: f64,
+    pub hypothesis_verdict: String,
+}
+
+/// Execute H5 Recursive Graph Bisection (BP) docID reordering ablation comparing:
+/// `unsorted_exhaustive`, `unsorted_bmw`, `unsorted_bmm`, `bp_bmw`, and `bp_bmm`
+/// on exact top-10 parity, varint posting compression, block skips, and 5-rep warm latency.
+pub fn run_bp_ablation(dataset: &EvalDataset, cfg: &SuiteConfig) -> BpDatasetReport {
+    let mut rss = PeakRssTracker::new();
+    let analyzer = Analyzer::default();
+    let doc_ids: Vec<String> = dataset.docs.iter().map(|d| d.id.clone()).collect();
+    let doc_texts: Vec<String> = dataset.docs.iter().map(|d| d.full_text()).collect();
+    let query_ids: Vec<String> = dataset.queries.iter().map(|q| q.id.clone()).collect();
+    let query_texts: Vec<String> = dataset.queries.iter().map(|q| q.text.clone()).collect();
+
+    let unsorted = InvertedIndex::build(&doc_texts, analyzer.clone(), cfg.bm25_params);
+    rss.sample();
+    let (bp_idx, bp_res) = InvertedIndex::build_with_bp_reorder(
+        &doc_texts,
+        analyzer,
+        cfg.bm25_params,
+        BpConfig::default(),
+    );
+    rss.sample();
+
+    let unsorted_payload_bytes = unsorted.postings_payload_bytes();
+    let bp_payload_bytes = bp_idx.postings_payload_bytes();
+    let payload_compression_ratio =
+        (unsorted_payload_bytes as f64) / (bp_payload_bytes.max(1) as f64);
+    let payload_bytes_saved_pct = if unsorted_payload_bytes > 0 {
+        100.0 * ((unsorted_payload_bytes as f64) - (bp_payload_bytes as f64))
+            / (unsorted_payload_bytes as f64)
+    } else {
+        0.0
+    };
+
+    let h5_k = 10usize;
+    let mut scratch = LexicalScratch::new(dataset.docs.len());
+
+    // Reference exact oracle: unsorted Exhaustive BM25+
+    let mut oracle_hits: Vec<Vec<(u32, f32)>> = Vec::with_capacity(query_texts.len());
+    let mut oracle_rankings: Vec<Vec<String>> = Vec::with_capacity(query_texts.len());
+    let mut oracle_postings = 0u64;
+    let mut oracle_blocks = 0u64;
+    for qt in &query_texts {
+        let mut c = AnytimeController::new(AnytimeConfig::unconstrained());
+        let (hits, st) = unsorted.search(
+            qt,
+            h5_k,
+            LexicalSearchMode::ExhaustiveBm25Plus,
+            &mut c,
+            &mut scratch,
+        );
+        oracle_postings += st.postings_evaluated;
+        oracle_blocks += st.blocks_decoded;
+        oracle_rankings.push(
+            hits.iter()
+                .map(|&(id, _)| doc_ids[id as usize].clone())
+                .collect(),
+        );
+        oracle_hits.push(hits);
+    }
+    let oracle_eval = evaluate_rankings(&query_ids, &oracle_rankings, &dataset.qrels);
+    let oracle_lat = benchmark_5rep_warm(
+        query_texts.len(),
+        cfg.warmup_reps,
+        cfg.timed_reps,
+        None,
+        |qi| {
+            let mut c = AnytimeController::new(AnytimeConfig::unconstrained());
+            let _ = unsorted.search(
+                &query_texts[qi],
+                h5_k,
+                LexicalSearchMode::ExhaustiveBm25Plus,
+                &mut c,
+                &mut scratch,
+            );
+            false
+        },
+    );
+    rss.sample();
+
+    let qn = query_texts.len().max(1) as f64;
+    let mut modes = vec![BpModeBenchmark {
+        mode_name: "unsorted_exhaustive".to_string(),
+        bp_reordered: false,
+        exact_top10_matches: query_texts.len(),
+        total_queries: query_texts.len(),
+        max_top10_score_diff: 0.0,
+        ndcg_at_10: oracle_eval.macro_avg.ndcg_at_10,
+        avg_blocks_decoded: oracle_blocks as f64 / qn,
+        avg_blocks_skipped: 0.0,
+        avg_postings_evaluated: oracle_postings as f64 / qn,
+        posting_reduction_ratio: 1.0,
+        latency: oracle_lat.clone(),
+        p50_speedup_vs_unsorted_exh: 1.0,
+        p95_speedup_vs_unsorted_exh: 1.0,
+        p99_speedup_vs_unsorted_exh: 1.0,
+    }];
+
+    let candidates: [(&str, &InvertedIndex, LexicalSearchMode, bool); 4] = [
+        (
+            "unsorted_bmw",
+            &unsorted,
+            LexicalSearchMode::BlockMaxWand,
+            false,
+        ),
+        (
+            "unsorted_bmm",
+            &unsorted,
+            LexicalSearchMode::BlockMaxMaxScore,
+            false,
+        ),
+        ("bp_bmw", &bp_idx, LexicalSearchMode::BlockMaxWand, true),
+        ("bp_bmm", &bp_idx, LexicalSearchMode::BlockMaxMaxScore, true),
+    ];
+
+    let mut best_bp_mode = "bp_bmm".to_string();
+    let mut best_bp_p95_speedup = 0.0_f64;
+    let mut best_bp_p50_speedup = 0.0_f64;
+    let mut all_bp_exact = true;
+
+    for (name, idx, mode, is_bp) in candidates {
+        let mut exact_matches = 0usize;
+        let mut max_diff = 0.0_f32;
+        let mut tot_blk = 0u64;
+        let mut tot_skip = 0u64;
+        let mut tot_post = 0u64;
+        let mut rankings = Vec::with_capacity(query_texts.len());
+
+        for (qi, qt) in query_texts.iter().enumerate() {
+            let mut c = AnytimeController::new(AnytimeConfig::unconstrained());
+            let (hits, st) = idx.search(qt, h5_k, mode, &mut c, &mut scratch);
+            tot_blk += st.blocks_decoded;
+            tot_skip += st.blocks_skipped;
+            tot_post += st.postings_evaluated;
+
+            let ref_hits = &oracle_hits[qi];
+            let mut ok = hits.len() == ref_hits.len();
+            if ok {
+                for (a, b) in ref_hits.iter().zip(hits.iter()) {
+                    let diff = (a.1 - b.1).abs();
+                    if diff > max_diff {
+                        max_diff = diff;
+                    }
+                    if a.0 != b.0 || diff > 1e-6 {
+                        ok = false;
+                    }
+                }
+            }
+            if ok {
+                exact_matches += 1;
+            }
+            rankings.push(
+                hits.iter()
+                    .map(|&(id, _)| doc_ids[id as usize].clone())
+                    .collect(),
+            );
+        }
+
+        let ev = evaluate_rankings(&query_ids, &rankings, &dataset.qrels);
+        let lat = benchmark_5rep_warm(
+            query_texts.len(),
+            cfg.warmup_reps,
+            cfg.timed_reps,
+            None,
+            |qi| {
+                let mut c = AnytimeController::new(AnytimeConfig::unconstrained());
+                let _ = idx.search(&query_texts[qi], h5_k, mode, &mut c, &mut scratch);
+                false
+            },
+        );
+        rss.sample();
+
+        let p50_sp = oracle_lat.p50_ms.median / lat.p50_ms.median.max(1e-9);
+        let p95_sp = oracle_lat.p95_ms.median / lat.p95_ms.median.max(1e-9);
+        let p99_sp = oracle_lat.p99_ms.median / lat.p99_ms.median.max(1e-9);
+
+        if is_bp {
+            if exact_matches != query_texts.len() {
+                all_bp_exact = false;
+            }
+            if p95_sp > best_bp_p95_speedup {
+                best_bp_p95_speedup = p95_sp;
+                best_bp_p50_speedup = p50_sp;
+                best_bp_mode = name.to_string();
+            }
+        }
+
+        modes.push(BpModeBenchmark {
+            mode_name: name.to_string(),
+            bp_reordered: is_bp,
+            exact_top10_matches: exact_matches,
+            total_queries: query_texts.len(),
+            max_top10_score_diff: max_diff,
+            ndcg_at_10: ev.macro_avg.ndcg_at_10,
+            avg_blocks_decoded: tot_blk as f64 / qn,
+            avg_blocks_skipped: tot_skip as f64 / qn,
+            avg_postings_evaluated: tot_post as f64 / qn,
+            posting_reduction_ratio: (oracle_postings as f64) / (tot_post.max(1) as f64),
+            latency: lat,
+            p50_speedup_vs_unsorted_exh: p50_sp,
+            p95_speedup_vs_unsorted_exh: p95_sp,
+            p99_speedup_vs_unsorted_exh: p99_sp,
+        });
+    }
+
+    let verdict = if all_bp_exact && best_bp_p95_speedup >= 2.0 && payload_bytes_saved_pct > 5.0 {
+        "PASS"
+    } else if all_bp_exact && best_bp_p95_speedup > 1.0 && payload_bytes_saved_pct > 0.0 {
+        "PARTIAL_SPEEDUP_AND_COMPRESSION"
+    } else {
+        "NULL_OR_FAIL"
+    };
+
+    BpDatasetReport {
+        dataset_name: dataset.name.clone(),
+        dataset_track: dataset.track.as_str().to_string(),
+        num_docs: dataset.docs.len(),
+        num_queries: dataset.queries.len(),
+        dataset_sha256s: dataset.file_sha256s.clone(),
+        unsorted_payload_bytes,
+        bp_payload_bytes,
+        payload_compression_ratio,
+        payload_bytes_saved_pct,
+        initial_log_gap_bits: bp_res.initial_log_gap_bits,
+        reordered_log_gap_bits: bp_res.reordered_log_gap_bits,
+        log_gap_reduction_pct: bp_res.log_gap_reduction_pct,
+        bp_build_ms: bp_res.build_ms,
+        peak_rss_mib: rss.peak_mib(),
+        modes,
+        best_bp_mode,
+        best_bp_p95_speedup,
+        best_bp_p50_speedup,
+        hypothesis_verdict: verdict.to_string(),
+    }
+}
+
+/// Extract structured H5 JSONL entry from a BP reordering report.
+pub fn extract_h5_log(report: &BpDatasetReport) -> HypothesisLogEntry {
+    HypothesisLogEntry {
+        dataset_name: report.dataset_name.clone(),
+        dataset_track: report.dataset_track.clone(),
+        model_backend: "lexical_bm25_plus_bp".to_string(),
+        hypothesis_id: "H5_BP_REORDER".to_string(),
+        verdict: report.hypothesis_verdict.clone(),
+        summary: format!(
+            "best={} p50={:.2}x p95={:.2}x, payload_saved={:.1}% ({:.2}x), log_gap_red={:.1}%, bp_build={:.0}ms",
+            report.best_bp_mode,
+            report.best_bp_p50_speedup,
+            report.best_bp_p95_speedup,
+            report.payload_bytes_saved_pct,
+            report.payload_compression_ratio,
+            report.log_gap_reduction_pct,
+            report.bp_build_ms
+        ),
+        primary_metric: report.best_bp_p95_speedup,
+        secondary_metric: report.payload_bytes_saved_pct,
+    }
+}
+
+/// Extract structured H6 JSONL entry from a Track R-Neural dataset ablation report.
+pub fn extract_h6_log(report: &DatasetAblationReport) -> HypothesisLogEntry {
+    let bm25 = report
+        .h3_fusion
+        .methods
+        .iter()
+        .find(|m| m.name == "lexical_bm25_plus")
+        .map_or(0.0, |m| m.metrics.ndcg_at_10);
+    let dense = report
+        .h3_fusion
+        .methods
+        .iter()
+        .find(|m| m.name == "dense_fp32_hnsw")
+        .map_or(0.0, |m| m.metrics.ndcg_at_10);
+    let rrf60 = report
+        .h3_fusion
+        .methods
+        .iter()
+        .find(|m| m.name == "rrf_k60")
+        .map_or(0.0, |m| m.metrics.ndcg_at_10);
+    let dbsf = report
+        .h3_fusion
+        .methods
+        .iter()
+        .find(|m| m.name.starts_with("dbsf_"))
+        .map_or(0.0, |m| m.metrics.ndcg_at_10);
+    let edaf = report
+        .h3_fusion
+        .methods
+        .iter()
+        .find(|m| m.name == "edaf")
+        .map_or(0.0, |m| m.metrics.ndcg_at_10);
+
+    HypothesisLogEntry {
+        dataset_name: report.dataset_name.clone(),
+        dataset_track: "real_public_beir_neural".to_string(),
+        model_backend: report.model_backend.clone(),
+        hypothesis_id: "H6_NEURAL_EDAF".to_string(),
+        verdict: report.h3_fusion.hypothesis_verdict.clone(),
+        summary: format!(
+            "bm25={:.4}, bge_dense={:.4}, rrf60={:.4}, dbsf={:.4}, edaf={:.4} (vs_rrf60={:+.4} [{:+.4},{:+.4}] p={:.4}; vs_best_cc({})={:+.4})",
+            bm25,
+            dense,
+            rrf60,
+            dbsf,
+            edaf,
+            report.h3_fusion.edaf_vs_rrf60.delta,
+            report.h3_fusion.edaf_vs_rrf60.ci_low_95,
+            report.h3_fusion.edaf_vs_rrf60.ci_high_95,
+            report.h3_fusion.edaf_vs_rrf60.p_value_two_sided,
+            report.h3_fusion.best_cc_name,
+            report.h3_fusion.edaf_vs_best_cc.delta
+        ),
+        primary_metric: edaf,
+        secondary_metric: report.h3_fusion.edaf_vs_rrf60.delta,
+    }
 }
 
 /// Write `SHA256SUMS.json` over every emitted artifact file in `results_dir`.

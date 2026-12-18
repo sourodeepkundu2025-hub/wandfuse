@@ -1,23 +1,25 @@
-//! `wandfuse` CLI: `build | query | eval | sweep | hash-verify`
+//! `wandfuse` CLI: `build | query | eval | sweep | bp-sweep | neural-sweep | hash-verify`
 
 use clap::{Parser, Subcommand, ValueEnum};
 use serde::Serialize;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use wandfuse_core::anytime::AnytimeConfig;
-use wandfuse_core::bm25_wand::{Bm25Params, LexicalSearchMode};
+use wandfuse_core::bm25_wand::{Bm25Params, BpConfig, InvertedIndex, LexicalSearchMode};
 use wandfuse_core::fusion::{
     ConvexConfig, ConvexNorm, DbsfConfig, EdafConfig, FusionStrategy, RrfConfig,
 };
 use wandfuse_core::manifest::{load_and_verify_index, save_index};
 use wandfuse_core::tokenizer::Analyzer;
-use wandfuse_core::vector_hnsw::{Bq1RescoreTier, HnswConfig, QuantMode};
+use wandfuse_core::vector_hnsw::{Bq1RescoreTier, HnswConfig, HnswIndex, QuantMode};
 use wandfuse_core::{HybridIndex, HybridScratch, HybridSearchConfig};
 use wandfuse_eval::beir_loader::{load_beir_dataset, EvalDataset};
 use wandfuse_eval::embedder::{DeterministicLocalEmbedder, EmbedderConfig};
+use wandfuse_eval::neural_loader::load_precomputed_embeddings;
 use wandfuse_eval::runner::{
-    extract_hypothesis_log, run_full_ablation, write_sha256sums, BaselineReceipt,
+    extract_h5_log, extract_h6_log, extract_hypothesis_log, run_bp_ablation, run_full_ablation,
+    run_full_ablation_with_embeddings, write_sha256sums, BaselineReceipt, BpDatasetReport,
     DatasetAblationReport, SuiteConfig,
 };
 use wandfuse_eval::synth_gen::{generate_synth_dataset, SynthConfig};
@@ -26,7 +28,7 @@ use wandfuse_eval::synth_gen::{generate_synth_dataset, SynthConfig};
 #[command(
     name = "wandfuse",
     version,
-    about = "Hybrid Block-Max WAND BM25+ + Quantized HNSW + EDAF + Anytime SLA Retrieval Engine"
+    about = "Hybrid Block-Max WAND/MaxScore BM25+ (with BP Reordering) + Quantized HNSW + EDAF + Anytime SLA Retrieval Engine"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -67,6 +69,9 @@ enum Commands {
         dim: usize,
         #[arg(long, value_enum, default_value_t = CliQuant::Sq8)]
         quant: CliQuant,
+        /// Apply Recursive Graph Bisection (BP) docID reordering before block compression.
+        #[arg(long, default_value_t = false)]
+        bp_reorder: bool,
     },
     /// Query a saved HybridIndex directory with selectable fusion and SLA mode.
     Query {
@@ -85,7 +90,7 @@ enum Commands {
         #[arg(long, default_value_t = 256)]
         dim: usize,
     },
-    /// Run a single-dataset evaluation (`B0` + `H1..H4`) and write report JSON.
+    /// Run a single-dataset evaluation (`B0` + `H1..H4`, or `H6` with `--embeddings-bin`) and write report JSON.
     Eval {
         #[arg(long)]
         beir_dir: Option<PathBuf>,
@@ -99,20 +104,24 @@ enum Commands {
         dim: usize,
         #[arg(long, default_value_t = 5)]
         timed_reps: usize,
+        /// Optional precomputed binary `f32` neural embeddings: `<corpus.f32.bin> <queries.f32.bin> <ids.json>`.
+        #[arg(long, num_args = 3, value_names = ["CORPUS_BIN", "QUERIES_BIN", "IDS_JSON"])]
+        embeddings_bin: Option<Vec<PathBuf>>,
+        /// Explicit provenance tag for precomputed neural embeddings (e.g. `onnx_bge_small_en_v1_5`).
+        #[arg(long, default_value = "onnx_bge_small_en_v1_5")]
+        model_backend: String,
+        /// Enable Recursive Graph Bisection (BP) docID reordering + Block-Max MaxScore.
+        #[arg(long, default_value_t = false)]
+        bp_reorder: bool,
         #[arg(long)]
         out_json: PathBuf,
     },
-    /// Execute full `/autoresearch` sweep across Track S and/or multiple Track R BEIR datasets,
-    /// emitting `baseline_receipt.json`, `HYPOTHESIS_LOG.jsonl`, `track_r_report.json`,
-    /// `track_s_report.json`, and `SHA256SUMS.json`.
+    /// Execute full `/autoresearch` sweep across Track S and/or multiple Track R BEIR datasets.
     Sweep {
-        /// Optional root directory containing extracted BEIR folders (`scifact`, `nfcorpus`, `fiqa`).
         #[arg(long)]
         beir_root: Option<PathBuf>,
-        /// Comma-separated BEIR dataset names under `--beir-root` (e.g. `scifact,nfcorpus,fiqa`).
         #[arg(long, default_value = "scifact,nfcorpus,fiqa")]
         beir_datasets: String,
-        /// Run synthetic Track S (`wandfuse-synth-50k` by default).
         #[arg(long, default_value_t = true)]
         run_track_s: bool,
         #[arg(long, default_value_t = 50000)]
@@ -123,7 +132,36 @@ enum Commands {
         dim: usize,
         #[arg(long, default_value_t = 5)]
         timed_reps: usize,
-        /// Directory where all receipt and report artifacts are written.
+        #[arg(long, default_value = "results")]
+        out_dir: PathBuf,
+    },
+    /// Execute H5 Recursive Graph Bisection (BP) docID reordering ablation on Track R BEIR datasets.
+    BpSweep {
+        #[arg(long)]
+        beir_root: PathBuf,
+        #[arg(long, default_value = "scifact,nfcorpus,fiqa")]
+        beir_datasets: String,
+        #[arg(long, default_value_t = 5)]
+        timed_reps: usize,
+        #[arg(long, default_value = "results")]
+        out_dir: PathBuf,
+    },
+    /// Execute H6 Track R-Neural ablation using precomputed ONNX embeddings (e.g. BGE-small-en-v1.5).
+    NeuralSweep {
+        #[arg(long)]
+        beir_root: PathBuf,
+        #[arg(long)]
+        neural_dir: PathBuf,
+        #[arg(long, default_value = "scifact,nfcorpus")]
+        beir_datasets: String,
+        #[arg(long, default_value = "bge_small")]
+        embed_prefix: String,
+        #[arg(long, default_value = "onnx_bge_small_en_v1_5")]
+        model_backend: String,
+        #[arg(long, default_value_t = true)]
+        bp_reorder: bool,
+        #[arg(long, default_value_t = 5)]
+        timed_reps: usize,
         #[arg(long, default_value = "results")]
         out_dir: PathBuf,
     },
@@ -147,12 +185,22 @@ struct TrackRBundle {
 #[derive(Serialize)]
 struct TrackRMacroSummary {
     num_datasets: usize,
+    mean_bm25_ndcg10: f64,
+    mean_dense_ndcg10: f64,
     mean_rrf60_ndcg10: f64,
     mean_dbsf_ndcg10: f64,
+    mean_best_cc_ndcg10: f64,
     mean_edaf_ndcg10: f64,
     mean_bmw_p95_speedup: f64,
     mean_sq8_ram_reduction: f64,
     mean_50pct_work_retention: f64,
+}
+
+#[derive(Serialize)]
+struct BpSweepBundle {
+    experiment_id: String,
+    dataset_track: String,
+    datasets: Vec<BpDatasetReport>,
 }
 
 fn to_quant_mode(q: CliQuant) -> QuantMode {
@@ -198,6 +246,72 @@ fn load_dataset_from_args(
     }
 }
 
+fn summarize_bundle(reports: &[DatasetAblationReport]) -> TrackRMacroSummary {
+    let n = reports.len().max(1) as f64;
+    let find_ndcg = |r: &DatasetAblationReport, name: &str| {
+        r.h3_fusion
+            .methods
+            .iter()
+            .find(|m| m.name == name)
+            .map_or(0.0, |m| m.metrics.ndcg_at_10)
+    };
+    TrackRMacroSummary {
+        num_datasets: reports.len(),
+        mean_bm25_ndcg10: reports
+            .iter()
+            .map(|r| find_ndcg(r, "lexical_bm25_plus"))
+            .sum::<f64>()
+            / n,
+        mean_dense_ndcg10: reports
+            .iter()
+            .map(|r| find_ndcg(r, "dense_fp32_hnsw"))
+            .sum::<f64>()
+            / n,
+        mean_rrf60_ndcg10: reports.iter().map(|r| find_ndcg(r, "rrf_k60")).sum::<f64>() / n,
+        mean_dbsf_ndcg10: reports
+            .iter()
+            .map(|r| {
+                r.h3_fusion
+                    .methods
+                    .iter()
+                    .find(|m| m.name.starts_with("dbsf_"))
+                    .map_or(0.0, |m| m.metrics.ndcg_at_10)
+            })
+            .sum::<f64>()
+            / n,
+        mean_best_cc_ndcg10: reports
+            .iter()
+            .map(|r| find_ndcg(r, &r.h3_fusion.best_cc_name))
+            .sum::<f64>()
+            / n,
+        mean_edaf_ndcg10: reports.iter().map(|r| find_ndcg(r, "edaf")).sum::<f64>() / n,
+        mean_bmw_p95_speedup: reports.iter().map(|r| r.h1_bmw.p95_speedup).sum::<f64>() / n,
+        mean_sq8_ram_reduction: reports
+            .iter()
+            .map(|r| r.h2_quant_hnsw.sq8_ram_reduction)
+            .sum::<f64>()
+            / n,
+        mean_50pct_work_retention: reports
+            .iter()
+            .map(|r| r.h4_anytime_sla.retention_at_50pct_work)
+            .sum::<f64>()
+            / n,
+    }
+}
+
+fn append_hypothesis_lines(out_dir: &Path, lines: &[String]) -> Result<(), String> {
+    let log_path = out_dir.join("HYPOTHESIS_LOG.jsonl");
+    let mut f = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+        .map_err(|e| e.to_string())?;
+    for line in lines {
+        writeln!(f, "{line}").map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 fn main() {
     let cli = Cli::parse();
     if let Err(err) = run(cli) {
@@ -214,6 +328,7 @@ fn run(cli: Cli) -> Result<(), String> {
             out_dir,
             dim,
             quant,
+            bp_reorder,
         } => {
             let dataset = load_dataset_from_args(beir_dir, None, synth_docs, 100)?;
             let doc_ids: Vec<String> = dataset.docs.iter().map(|d| d.id.clone()).collect();
@@ -228,16 +343,23 @@ fn run(cli: Cli) -> Result<(), String> {
                 },
             );
             let vecs = embedder.encode_batch(&doc_texts);
-            let index = HybridIndex::build(
-                &doc_ids,
-                &doc_texts,
-                &vecs,
-                dim,
-                analyzer,
-                Bm25Params::default(),
-                to_quant_mode(quant),
-                HnswConfig::default(),
-            );
+            let lexical = if bp_reorder {
+                let (idx, _) = InvertedIndex::build_with_bp_reorder(
+                    &doc_texts,
+                    analyzer,
+                    Bm25Params::default(),
+                    BpConfig::default(),
+                );
+                idx
+            } else {
+                InvertedIndex::build(&doc_texts, analyzer, Bm25Params::default())
+            };
+            let dense = HnswIndex::build(&vecs, dim, to_quant_mode(quant), HnswConfig::default());
+            let index = HybridIndex {
+                doc_ids,
+                lexical,
+                dense,
+            };
             let manifest = save_index(&index, &out_dir).map_err(|e| e.to_string())?;
             println!(
                 "{}",
@@ -278,10 +400,15 @@ fn run(cli: Cli) -> Result<(), String> {
                 CliFusion::Dbsf => FusionStrategy::Dbsf(DbsfConfig::default()),
                 CliFusion::Edaf => FusionStrategy::Edaf(EdafConfig::default()),
             };
+            let lex_mode = if index.lexical.is_bp_reordered() {
+                LexicalSearchMode::BlockMaxMaxScore
+            } else {
+                LexicalSearchMode::BlockMaxWand
+            };
             let cfg = HybridSearchConfig {
                 top_k,
                 candidate_depth: top_k.max(100),
-                lexical_mode: LexicalSearchMode::BlockMaxWand,
+                lexical_mode: lex_mode,
                 ef_search_override: None,
                 fusion: strategy,
                 anytime: AnytimeConfig::unconstrained(),
@@ -309,16 +436,34 @@ fn run(cli: Cli) -> Result<(), String> {
             synth_queries,
             dim,
             timed_reps,
+            embeddings_bin,
+            model_backend,
+            bp_reorder,
             out_json,
         } => {
             let dataset =
                 load_dataset_from_args(beir_dir, dataset_name, synth_docs, synth_queries)?;
+            let pre = if let Some(paths) = embeddings_bin {
+                Some(
+                    load_precomputed_embeddings(
+                        &paths[0],
+                        &paths[1],
+                        &paths[2],
+                        &model_backend,
+                        &dataset,
+                    )
+                    .map_err(|e| e.to_string())?,
+                )
+            } else {
+                None
+            };
             let cfg = SuiteConfig {
-                embedder_dim: dim,
+                embedder_dim: pre.as_ref().map_or(dim, |p| p.dim),
                 timed_reps,
                 ..SuiteConfig::default()
             };
-            let report = run_full_ablation(&dataset, &cfg);
+            let report =
+                run_full_ablation_with_embeddings(&dataset, &cfg, pre.as_ref(), bp_reorder);
             if let Some(parent) = out_json.parent() {
                 if !parent.as_os_str().is_empty() {
                     fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -327,9 +472,10 @@ fn run(cli: Cli) -> Result<(), String> {
             let payload = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
             fs::write(&out_json, payload).map_err(|e| e.to_string())?;
             println!(
-                "Completed {} ({}) | B0 nDCG@10={:.4} | H1={} ({:.2}x) | H2={} | H3={} | H4={}",
+                "Completed {} ({}, backend={}) | B0 nDCG@10={:.4} | H1={} ({:.2}x) | H2={} | H3={} | H4={}",
                 report.dataset_name,
                 report.dataset_track,
+                report.model_backend,
                 report.baseline_b0.baseline_metrics.ndcg_at_10,
                 report.h1_bmw.hypothesis_verdict,
                 report.h1_bmw.p95_speedup,
@@ -358,7 +504,6 @@ fn run(cli: Cli) -> Result<(), String> {
             let mut all_baselines: Vec<BaselineReceipt> = Vec::new();
             let mut log_lines: Vec<String> = Vec::new();
 
-            // Track S
             if run_track_s {
                 let s_name = format!("wandfuse-synth-{}k", synth_docs / 1000);
                 eprintln!("[wandfuse] Running Track S: {s_name} ({synth_docs} docs, {synth_queries} queries)...");
@@ -371,17 +516,6 @@ fn run(cli: Cli) -> Result<(), String> {
                     },
                 );
                 let rep = run_full_ablation(&ds, &cfg);
-                eprintln!(
-                    "[wandfuse] Track S done | RSS={:.1} MiB | H1={} ({:.2}x) | H2={} | H3={} (delta={:+.4}) | H4={} ({:.1}%)",
-                    rep.peak_rss_mib,
-                    rep.h1_bmw.hypothesis_verdict,
-                    rep.h1_bmw.p95_speedup,
-                    rep.h2_quant_hnsw.hypothesis_verdict,
-                    rep.h3_fusion.hypothesis_verdict,
-                    rep.h3_fusion.edaf_vs_rrf60.delta,
-                    rep.h4_anytime_sla.hypothesis_verdict,
-                    rep.h4_anytime_sla.retention_at_50pct_work
-                );
                 all_baselines.push(rep.baseline_b0.clone());
                 for entry in extract_hypothesis_log(&rep) {
                     log_lines.push(serde_json::to_string(&entry).map_err(|e| e.to_string())?);
@@ -393,7 +527,6 @@ fn run(cli: Cli) -> Result<(), String> {
                 .map_err(|e| e.to_string())?;
             }
 
-            // Track R (real public BEIR)
             if let Some(root) = beir_root {
                 let mut track_r_reports: Vec<DatasetAblationReport> = Vec::new();
                 for ds_name in beir_datasets
@@ -403,98 +536,21 @@ fn run(cli: Cli) -> Result<(), String> {
                 {
                     let dir = root.join(ds_name);
                     if !dir.exists() {
-                        eprintln!("[wandfuse] Skipping missing BEIR directory for {ds_name}");
                         continue;
                     }
-                    eprintln!("[wandfuse] Loading Track R BEIR dataset: {ds_name}...");
                     let ds = load_beir_dataset(&dir, ds_name).map_err(|e| e.to_string())?;
-                    eprintln!(
-                        "[wandfuse] Running Track R {ds_name}: {} docs, {} judged queries...",
-                        ds.docs.len(),
-                        ds.queries.len()
-                    );
                     let rep = run_full_ablation(&ds, &cfg);
-                    eprintln!(
-                        "[wandfuse] Track R {ds_name} done | RSS={:.1} MiB | H1={} ({:.2}x) | H2={} | H3={} (delta={:+.4}) | H4={} ({:.1}%)",
-                        rep.peak_rss_mib,
-                        rep.h1_bmw.hypothesis_verdict,
-                        rep.h1_bmw.p95_speedup,
-                        rep.h2_quant_hnsw.hypothesis_verdict,
-                        rep.h3_fusion.hypothesis_verdict,
-                        rep.h3_fusion.edaf_vs_rrf60.delta,
-                        rep.h4_anytime_sla.hypothesis_verdict,
-                        rep.h4_anytime_sla.retention_at_50pct_work
-                    );
                     all_baselines.push(rep.baseline_b0.clone());
                     for entry in extract_hypothesis_log(&rep) {
                         log_lines.push(serde_json::to_string(&entry).map_err(|e| e.to_string())?);
                     }
                     track_r_reports.push(rep);
                 }
-
                 if !track_r_reports.is_empty() {
-                    let n = track_r_reports.len() as f64;
-                    let mean_rrf60 = track_r_reports
-                        .iter()
-                        .map(|r| {
-                            r.h3_fusion
-                                .methods
-                                .iter()
-                                .find(|m| m.name == "rrf_k60")
-                                .map_or(0.0, |m| m.metrics.ndcg_at_10)
-                        })
-                        .sum::<f64>()
-                        / n;
-                    let mean_dbsf = track_r_reports
-                        .iter()
-                        .map(|r| {
-                            r.h3_fusion
-                                .methods
-                                .iter()
-                                .find(|m| m.name.starts_with("dbsf_"))
-                                .map_or(0.0, |m| m.metrics.ndcg_at_10)
-                        })
-                        .sum::<f64>()
-                        / n;
-                    let mean_edaf = track_r_reports
-                        .iter()
-                        .map(|r| {
-                            r.h3_fusion
-                                .methods
-                                .iter()
-                                .find(|m| m.name == "edaf")
-                                .map_or(0.0, |m| m.metrics.ndcg_at_10)
-                        })
-                        .sum::<f64>()
-                        / n;
-                    let mean_bmw_sp = track_r_reports
-                        .iter()
-                        .map(|r| r.h1_bmw.p95_speedup)
-                        .sum::<f64>()
-                        / n;
-                    let mean_sq8_ram = track_r_reports
-                        .iter()
-                        .map(|r| r.h2_quant_hnsw.sq8_ram_reduction)
-                        .sum::<f64>()
-                        / n;
-                    let mean_ret = track_r_reports
-                        .iter()
-                        .map(|r| r.h4_anytime_sla.retention_at_50pct_work)
-                        .sum::<f64>()
-                        / n;
-
                     let bundle = TrackRBundle {
                         dataset_track: "real_public_beir".to_string(),
                         model_backend: "deterministic_local".to_string(),
-                        macro_summary: TrackRMacroSummary {
-                            num_datasets: track_r_reports.len(),
-                            mean_rrf60_ndcg10: mean_rrf60,
-                            mean_dbsf_ndcg10: mean_dbsf,
-                            mean_edaf_ndcg10: mean_edaf,
-                            mean_bmw_p95_speedup: mean_bmw_sp,
-                            mean_sq8_ram_reduction: mean_sq8_ram,
-                            mean_50pct_work_retention: mean_ret,
-                        },
+                        macro_summary: summarize_bundle(&track_r_reports),
                         datasets: track_r_reports,
                     };
                     fs::write(
@@ -505,7 +561,6 @@ fn run(cli: Cli) -> Result<(), String> {
                 }
             }
 
-            // Write frozen baseline_receipt.json (merged if already present or fresh)
             let baseline_path = out_dir.join("baseline_receipt.json");
             let mut merged_baselines = if baseline_path.exists() {
                 fs::read_to_string(&baseline_path)
@@ -525,20 +580,139 @@ fn run(cli: Cli) -> Result<(), String> {
             )
             .map_err(|e| e.to_string())?;
 
-            // Append/update HYPOTHESIS_LOG.jsonl
-            let log_path = out_dir.join("HYPOTHESIS_LOG.jsonl");
-            let mut f = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&log_path)
-                .map_err(|e| e.to_string())?;
-            for line in log_lines {
-                writeln!(f, "{line}").map_err(|e| e.to_string())?;
-            }
-
+            append_hypothesis_lines(&out_dir, &log_lines)?;
             let sums = write_sha256sums(&out_dir).map_err(|e| e.to_string())?;
             eprintln!(
                 "[wandfuse] Wrote SHA256SUMS.json ({} artifacts verified).",
+                sums.len()
+            );
+        }
+        Commands::BpSweep {
+            beir_root,
+            beir_datasets,
+            timed_reps,
+            out_dir,
+        } => {
+            fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
+            let cfg = SuiteConfig {
+                timed_reps,
+                ..SuiteConfig::default()
+            };
+            let mut reports: Vec<BpDatasetReport> = Vec::new();
+            let mut log_lines: Vec<String> = Vec::new();
+
+            for ds_name in beir_datasets
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let dir = beir_root.join(ds_name);
+                if !dir.exists() {
+                    return Err(format!("Missing BEIR directory for {ds_name}"));
+                }
+                eprintln!("[wandfuse] H5 BP Sweep loading BEIR {ds_name}...");
+                let ds = load_beir_dataset(&dir, ds_name).map_err(|e| e.to_string())?;
+                let rep = run_bp_ablation(&ds, &cfg);
+                eprintln!(
+                    "[wandfuse] H5 {ds_name} done | {} | best={} p50={:.2}x p95={:.2}x | saved={:.1}% ({:.2}x) | log_gap=-{:.1}% | bp_build={:.0}ms | RSS={:.1} MiB",
+                    rep.hypothesis_verdict,
+                    rep.best_bp_mode,
+                    rep.best_bp_p50_speedup,
+                    rep.best_bp_p95_speedup,
+                    rep.payload_bytes_saved_pct,
+                    rep.payload_compression_ratio,
+                    rep.log_gap_reduction_pct,
+                    rep.bp_build_ms,
+                    rep.peak_rss_mib
+                );
+                let h5_entry = extract_h5_log(&rep);
+                log_lines.push(serde_json::to_string(&h5_entry).map_err(|e| e.to_string())?);
+                reports.push(rep);
+            }
+
+            let bundle = BpSweepBundle {
+                experiment_id: "h5_bp_docid_reordering".to_string(),
+                dataset_track: "real_public_beir".to_string(),
+                datasets: reports,
+            };
+            fs::write(
+                out_dir.join("track_r_bp_report.json"),
+                serde_json::to_string_pretty(&bundle).map_err(|e| e.to_string())?,
+            )
+            .map_err(|e| e.to_string())?;
+            append_hypothesis_lines(&out_dir, &log_lines)?;
+            let sums = write_sha256sums(&out_dir).map_err(|e| e.to_string())?;
+            eprintln!(
+                "[wandfuse] H5 complete; updated SHA256SUMS.json ({} artifacts).",
+                sums.len()
+            );
+        }
+        Commands::NeuralSweep {
+            beir_root,
+            neural_dir,
+            beir_datasets,
+            embed_prefix,
+            model_backend,
+            bp_reorder,
+            timed_reps,
+            out_dir,
+        } => {
+            fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
+            let mut reports: Vec<DatasetAblationReport> = Vec::new();
+            let mut log_lines: Vec<String> = Vec::new();
+
+            for ds_name in beir_datasets
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let beir_dir = beir_root.join(ds_name);
+                let corpus_bin =
+                    neural_dir.join(format!("{embed_prefix}_{ds_name}_corpus.f32.bin"));
+                let queries_bin =
+                    neural_dir.join(format!("{embed_prefix}_{ds_name}_queries.f32.bin"));
+                let ids_json = neural_dir.join(format!("{embed_prefix}_{ds_name}_ids.json"));
+
+                eprintln!("[wandfuse] H6 Track R-Neural loading {ds_name} ({model_backend})...");
+                let ds = load_beir_dataset(&beir_dir, ds_name).map_err(|e| e.to_string())?;
+                let pre = load_precomputed_embeddings(
+                    &corpus_bin,
+                    &queries_bin,
+                    &ids_json,
+                    &model_backend,
+                    &ds,
+                )
+                .map_err(|e| e.to_string())?;
+                let cfg = SuiteConfig {
+                    embedder_dim: pre.dim,
+                    timed_reps,
+                    ..SuiteConfig::default()
+                };
+                let rep = run_full_ablation_with_embeddings(&ds, &cfg, Some(&pre), bp_reorder);
+                let h6_entry = extract_h6_log(&rep);
+                eprintln!(
+                    "[wandfuse] H6 {ds_name} done | {} | {}",
+                    h6_entry.verdict, h6_entry.summary
+                );
+                log_lines.push(serde_json::to_string(&h6_entry).map_err(|e| e.to_string())?);
+                reports.push(rep);
+            }
+
+            let bundle = TrackRBundle {
+                dataset_track: "real_public_beir_neural".to_string(),
+                model_backend,
+                macro_summary: summarize_bundle(&reports),
+                datasets: reports,
+            };
+            fs::write(
+                out_dir.join("track_r_neural_report.json"),
+                serde_json::to_string_pretty(&bundle).map_err(|e| e.to_string())?,
+            )
+            .map_err(|e| e.to_string())?;
+            append_hypothesis_lines(&out_dir, &log_lines)?;
+            let sums = write_sha256sums(&out_dir).map_err(|e| e.to_string())?;
+            eprintln!(
+                "[wandfuse] H6 complete; updated SHA256SUMS.json ({} artifacts).",
                 sums.len()
             );
         }
