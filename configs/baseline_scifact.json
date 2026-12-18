@@ -14,8 +14,8 @@
   "hnsw": {
     "quant_mode": "fp32",
     "m": 16,
-    "ef_construction": 80,
-    "ef_search": 64,
+    "ef_construction": 64,
+    "ef_search": 200,
     "seed": 42
   },
   "fusion": {
@@ -29,7 +29,7 @@
     "top_k": 100,
     "warmup_reps": 1,
     "timed_reps": 5,
-    "bootstrap_resamples": 2000,
+    "bootstrap_resamples": 10000,
     "bootstrap_seed": 42
   }
 }

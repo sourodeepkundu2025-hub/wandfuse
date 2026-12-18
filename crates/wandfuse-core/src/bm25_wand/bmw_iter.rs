@@ -79,6 +79,8 @@ pub struct LexicalScratch {
     block_buf: DecodedBlock,
     /// Reusable per-term decoded block buffers (keeps `WandCursor` <= 48 bytes).
     wand_bufs: Vec<DecodedBlock>,
+    /// Reusable per-term shallow block-max buffer for `search_bmm` (unbounded `first_ess`).
+    bmm_non_ess_bms: Vec<f32>,
 }
 
 impl LexicalScratch {
@@ -90,6 +92,7 @@ impl LexicalScratch {
             stamp: 0,
             block_buf: DecodedBlock::default(),
             wand_bufs: Vec::with_capacity(32),
+            bmm_non_ess_bms: Vec::with_capacity(64),
         }
     }
 
@@ -103,6 +106,9 @@ impl LexicalScratch {
     fn ensure_wand_bufs(&mut self, count: usize) {
         if self.wand_bufs.len() < count {
             self.wand_bufs.resize_with(count, DecodedBlock::default);
+        }
+        if self.bmm_non_ess_bms.len() < count {
+            self.bmm_non_ess_bms.resize(count, 0.0);
         }
     }
 
@@ -815,6 +821,7 @@ impl InvertedIndex {
     ) -> Vec<(u32, f32)> {
         scratch.ensure_wand_bufs(q_terms.len());
         let bufs = &mut scratch.wand_bufs;
+        let non_ess_bms = &mut scratch.bmm_non_ess_bms;
 
         let mut cursors: Vec<WandCursor<'_>> = Vec::with_capacity(q_terms.len());
         for &(tid, q_tf) in q_terms {
@@ -845,7 +852,6 @@ impl InvertedIndex {
         let mut heap: BinaryHeap<HeapEntry> = BinaryHeap::with_capacity(k + 1);
         let mut gamma = 1.0_f32;
         let mut first_ess = 0usize;
-        let mut bm_stack = [0.0_f32; 64];
         let mut skip_streak = 0u32;
 
         loop {
@@ -930,15 +936,12 @@ impl InvertedIndex {
                 if heap_full && (doc_score as f32) + non_ess_global < threshold {
                     survived = false;
                 } else {
-                    let use_stack = first_ess <= bm_stack.len();
                     let mut non_ess_bm_sum = 0.0_f32;
                     if heap_full {
                         for i in 0..first_ess {
                             let (bm, _) = cursors[i].shallow_block_max(min_doc);
                             non_ess_bm_sum += bm;
-                            if use_stack {
-                                bm_stack[i] = bm;
-                            }
+                            non_ess_bms[i] = bm;
                         }
                         if (doc_score as f32) + non_ess_bm_sum < threshold {
                             survived = false;
@@ -952,8 +955,8 @@ impl InvertedIndex {
                             non_ess_global
                         };
                         for i in (0..first_ess).rev() {
-                            let bm_i = if heap_full && use_stack {
-                                bm_stack[i]
+                            let bm_i = if heap_full {
+                                non_ess_bms[i]
                             } else {
                                 cursors[i].list_max
                             };

@@ -1,10 +1,10 @@
 //! Three-tier vector quantization storage:
 //! - `FP32`: Uncompressed unit-normalized `f32` vectors.
-//! - `SQ8`: Per-dimension affine `u8` quantization (`4x` memory reduction) with asymmetric `i32` dot.
+//! - `SQ8`: Per-dimension affine `u8` quantization (`4x` memory reduction) with overflow-safe asymmetric `i64` dot.
 //! - `BQ1`: Mean-centered `u64` bitpacked binary quantization (`~32x` navigation RAM reduction)
 //!   with optional top-`R` SQ8 or FP32 asymmetric rescoring.
 
-use crate::vector_hnsw::distance::{dot_f32, dot_sq8_i32, hamming_sim_bq1, l2_normalize_in_place};
+use crate::vector_hnsw::distance::{dot_f32, dot_sq8_i64, hamming_sim_bq1, l2_normalize_in_place};
 use serde::{Deserialize, Serialize};
 
 /// Precision tier used for HNSW graph navigation and scoring.
@@ -35,6 +35,10 @@ pub struct VectorMemoryStats {
     pub navigation_vector_bytes: usize,
     pub rescore_vector_bytes: usize,
     pub total_vector_bytes: usize,
+    #[serde(default)]
+    pub navigation_vector_mib: f64,
+    #[serde(default)]
+    pub total_vector_mib: f64,
     pub nav_compression_ratio: f64,
     pub total_compression_ratio: f64,
 }
@@ -49,7 +53,7 @@ pub struct Sq8Store {
     pub codes: Vec<u8>,
 }
 
-/// Precomputed query representation for fast asymmetric `i32` SQ8 dot product.
+/// Precomputed query representation for fast asymmetric `i64` SQ8 dot product.
 #[derive(Debug, Clone)]
 pub struct Sq8Query {
     pub q_i16: Vec<i16>,
@@ -153,7 +157,7 @@ impl Sq8Store {
     pub fn score_prepared(&self, q: &Sq8Query, doc_id: usize) -> f32 {
         let offset = doc_id * self.dim;
         let code = &self.codes[offset..offset + self.dim];
-        dot_sq8_i32(&q.q_i16, code, q.q_scale, q.bias)
+        dot_sq8_i64(&q.q_i16, code, q.q_scale, q.bias)
     }
 
     /// Reconstruct approximate FP32 vector for index-time node-to-node comparisons.
@@ -541,6 +545,8 @@ impl QuantizedVectorStore {
             navigation_vector_bytes: nav_bytes,
             rescore_vector_bytes: rescore_bytes,
             total_vector_bytes: total,
+            navigation_vector_mib: (nav_bytes as f64) / 1_048_576.0,
+            total_vector_mib: (total as f64) / 1_048_576.0,
             nav_compression_ratio: nav_ratio,
             total_compression_ratio: total_ratio,
         }
@@ -589,5 +595,31 @@ mod tests {
             max_err = max_err.max((s_fp - s_sq).abs());
         }
         assert!(max_err < 0.03, "SQ8 max dot error too large: {max_err}");
+    }
+
+    #[test]
+    fn sq8_dim_384_unit_self_match_beats_antipodal_without_overflow() {
+        // Gate 6 P0-5 regression: aligned unit vectors at BGE-small dim=384.
+        let dim = 384usize;
+        let val = 1.0_f32 / (dim as f32).sqrt();
+        let mut raw = Vec::with_capacity(2 * dim);
+        raw.extend(std::iter::repeat_n(val, dim));
+        raw.extend(std::iter::repeat_n(-val, dim));
+
+        let sq8 = QuantizedVectorStore::from_raw_vectors(&raw, dim, QuantMode::Sq8);
+        let q = vec![val; dim];
+        let pq = sq8.prepare_query(&q);
+        let s_pos = sq8.nav_similarity(&pq, 0);
+        let s_neg = sq8.nav_similarity(&pq, 1);
+
+        assert!(
+            (s_pos - 1.0).abs() < 1e-3,
+            "expected unit self-match ~+1.0 at D=384, got {s_pos}"
+        );
+        assert!(
+            (s_neg + 1.0).abs() < 1e-3,
+            "expected antipodal ~-1.0 at D=384, got {s_neg}"
+        );
+        assert!(s_pos > s_neg);
     }
 }
