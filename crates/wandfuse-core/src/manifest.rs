@@ -85,6 +85,18 @@ fn hash_inverted_index(inv: &InvertedIndex, h: &mut Sha256) {
         h.update(dl.to_le_bytes());
     }
 
+    // Optional BP docID reordering permutation map
+    match &inv.internal_to_external {
+        Some(map) => {
+            h.update([1u8]);
+            h.update((map.len() as u64).to_le_bytes());
+            for &ext_id in map {
+                h.update(ext_id.to_le_bytes());
+            }
+        }
+        None => h.update([0u8]),
+    }
+
     // Sorted vocabulary & compressed block postings
     h.update((inv.vocab.len() as u64).to_le_bytes());
     for (term, pl) in inv.vocab.iter().zip(inv.postings.iter()) {
